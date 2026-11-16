@@ -33,10 +33,14 @@ import dispatch_engine
 import dispatches
 import externals
 import mailbox
+import mail_refresh
 import news_sources
 import opportunities
 import paths
+import arcs
+import quests
 import router
+import schedule
 import todos
 import updater
 import voice
@@ -67,6 +71,8 @@ BROWSER_TEXT_EXTS = {
     ".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".log", ".py",
     ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".css",
     ".toml", ".ini", ".cfg", ".sh", ".ps1", ".bat", ".luau",
+    # Course code the Quests guide links to (C/C++/Java-family labs).
+    ".c", ".h", ".cpp", ".hpp", ".cc", ".java", ".go", ".rs", ".sql",
 }
 BROWSER_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 BROWSER_PREVIEW_BYTES = 64 * 1024
@@ -988,7 +994,8 @@ def api_vault_revision():
     # notice writes it didn't make. todos.revision() is a single stat (no read,
     # no parse) and sits outside the cached vault walk, which stays purely about
     # the vault so a to-do write can never invalidate the expensive scan.
-    return jsonify(dict(_vault_revision(), todos=todos.revision()))
+    return jsonify(dict(_vault_revision(), todos=todos.revision(),
+                        quests=quests.revision(), schedule=schedule.revision()))
 
 
 def _price_for(model: str) -> tuple[float, float, float, float] | None:
@@ -1012,10 +1019,10 @@ def _local_day(ts: str) -> str:
 
 
 # Rolling windows for the Claude usage bars. Claude Code keeps no plan-quota
-# data on disk (no resets/utilization/remaining fields anywhere in ~/.claude,
-# and the CLI has no `usage` subcommand — /usage asks the server), so these
-# bars fill against the heaviest window this machine has actually recorded
-# rather than a real subscription limit. Labelled as such in the UI.
+# data in its transcripts (/usage asks the server), so these bars fill against
+# the heaviest window this machine has actually recorded rather than a real
+# subscription limit. Labelled as such in the UI. They are the fallback when
+# CLAUDE_RATE_LIMITS_FILE (below) is missing.
 LIMIT_WINDOWS = (
     ("session", "Session (5h)", 5 * 3600),
     ("weekly", "Week (7d)", 7 * 86400),
@@ -1176,6 +1183,52 @@ def load_usage(days: int = 14) -> dict:
         "by_model": sorted(by_model.values(), key=lambda x: x["total"], reverse=True),
         "by_day": daily,
         "limits": _rolling_limits(events, time.time()),
+    }
+
+
+# Real plan limits. Claude Code passes `rate_limits` (five_hour / seven_day,
+# each with used_percentage and resets_at) to the status-line command on every
+# refresh for Pro/Max accounts; ~/.claude/statusline-command.sh saves that block
+# here as {"updated_at": epoch, "rate_limits": {...}}. It only updates while a
+# Claude Code session is open, so the UI shows its age.
+CLAUDE_RATE_LIMITS_FILE = Path.home() / ".claude" / "rate_limits.json"
+CLAUDE_RATE_WINDOWS = (("five_hour", "5-hour limit"), ("seven_day", "Weekly limit"))
+
+
+def load_claude_rate_limits() -> dict:
+    """Latest Claude plan-limit snapshot saved by the status line, if any."""
+    try:
+        data = json.loads(CLAUDE_RATE_LIMITS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"available": False, "windows": []}
+    raw = data.get("rate_limits") if isinstance(data, dict) else None
+    if not isinstance(raw, dict):
+        return {"available": False, "windows": []}
+    now = time.time()
+    windows = []
+    for key, label in CLAUDE_RATE_WINDOWS:
+        win = raw.get(key)
+        if not isinstance(win, dict):
+            continue
+        try:
+            used = float(win.get("used_percentage") or 0)
+        except (TypeError, ValueError, OverflowError):
+            used = 0.0
+        resets_at = _usage_int(win.get("resets_at")) or None
+        windows.append({
+            "kind": key,
+            "label": label,
+            "used_percent": max(0.0, min(100.0, used)),
+            "resets_at": resets_at,
+            # The window rolled over after the snapshot, so its % is outdated.
+            "expired": bool(resets_at and resets_at <= now),
+        })
+    updated = _usage_int(data.get("updated_at"))
+    return {
+        "available": bool(windows),
+        "windows": windows,
+        "updated_at": _iso_local(updated),
+        "age_seconds": max(0, int(now - updated)) if updated else None,
     }
 
 
@@ -1354,6 +1407,7 @@ def load_codex_usage(days: int = 14) -> dict:
 @app.route("/api/usage")
 def api_usage():
     claude = load_usage()
+    claude["rate_limits"] = load_claude_rate_limits()
     chatgpt = load_codex_usage()
     # Preserve the original Claude fields for older clients while adding
     # provider-specific payloads for the expanded Overview.
@@ -2653,7 +2707,11 @@ def api_mail_important():
     per-account failures come back in `errors`, never a 500.
     """
     try:
-        return jsonify(mailbox.important_messages())
+        out = mailbox.important_messages()
+        # Newly arrived mail gets scored in the background, never in this request.
+        out["refreshing"] = (out["available"] and not app.config.get("TESTING")
+                             and mail_refresh.start())
+        return jsonify(out)
     except mailbox.MailboxError as e:
         return jsonify({"available": False, "messages": [], "errors": [e.message]})
 
@@ -2906,16 +2964,21 @@ def _resolve_attachments(raw) -> list:
 
 
 def _run_chat_turn(messages, tier, user_system=None, model=None, attachments=None,
-                   edit_mode=False, emit=None) -> dict:
-    """Run one normalized chat turn, optionally reporting safe live activity."""
+                   edit_mode=False, emit=None, research=False) -> dict:
+    """Run one normalized chat turn, optionally reporting safe live activity.
+
+    research=True (the Quests guide) puts the in-process API tiers on the
+    read-only vault loop even without Edit mode, plus the public-web tools, so
+    every tier can open and cite real sources."""
     attachments = attachments or []
     use_loop = (tier == "fast"
-                or (tier in ("smart", "openai", "gemini", "vertex") and edit_mode))
+                or (tier in ("smart", "openai", "gemini", "vertex") and (edit_mode or research)))
     if use_loop and not attachments:
         try:
             return agent.chat_vault(
                 messages, tier=tier, system=user_system, max_tokens=2048, model=model,
-                allow_write=edit_mode, max_steps=8 if edit_mode else 6, emit=emit,
+                allow_write=edit_mode, max_steps=8 if (edit_mode or research) else 6, emit=emit,
+                extra_tools=("web_search", "fetch_url") if research else (),
             )
         except router.RouterError:
             if tier != "fast":
@@ -3105,12 +3168,17 @@ def _codex_tool_label(item: dict) -> tuple[str, dict]:
 
 
 def _chat_stream_worker(run_id, messages, system, model, attachments, edit_mode,
-                        tier="claude"):
+                        tier="claude", research=False, finalize=None):
     """Run any provider and map its richest safe events onto shared UI steps.
 
     `think` is always a provider-supplied readable summary, never hidden
     chain-of-thought. `text` is answer text and `tool` is compact activity
     metadata. Only the authoritative final reply is persisted.
+
+    research grants read-only source tools (see _run_chat_turn). finalize, if
+    given, is called as finalize(reply, steps, model) *before* the run reads as
+    done and returns the reply to publish — the Quests guide uses it to record
+    sources and save the transcript, so a client that sees "done" can reload.
     """
     def append(ev):
         with _CHAT_STREAMS_LOCK:
@@ -3196,7 +3264,7 @@ def _chat_stream_worker(run_id, messages, system, model, attachments, edit_mode,
         elif tier == "claude":
             for ev in router.claude_code_chat_stream(
                     messages, system=system, model=model,
-                    attachments=attachments, allow_write=edit_mode):
+                    attachments=attachments, allow_write=edit_mode, research=research):
                 etype = ev.get("type")
                 if etype == "system" and ev.get("subtype") == "init":
                     model_used = ev.get("model") or model_used
@@ -3291,11 +3359,17 @@ def _chat_stream_worker(run_id, messages, system, model, attachments, edit_mode,
 
             result = _run_chat_turn(
                 messages, tier, system, model, attachments, edit_mode, emit=emit,
+                research=research,
             )
             reply = _strip_tool_markup(result.get("reply") or "")
             model_used = str(result.get("model") or model or "")
             if reply:
                 append({"type": "text", "text": reply})
+        if finalize is not None:
+            with _CHAT_STREAMS_LOCK:
+                run = _CHAT_STREAMS.get(run_id)
+                steps = list(run["steps"]) if run is not None else []
+            reply = finalize(reply, steps, model_used)
         with _CHAT_STREAMS_LOCK:
             run = _CHAT_STREAMS.get(run_id)
             if run is not None:
@@ -3479,6 +3553,1276 @@ def api_todos_clear_done():
     """Drop every completed item at once."""
     return jsonify({"removed": todos.clear_done()})
 
+
+# ── Daily schedule ───────────────────────────────────────────────────────────
+# schedule.py owns the store and the planner. The plan is recomputed on every read
+# so vault deadlines, to-dos, and new events all move the flexible blocks.
+
+@app.errorhandler(schedule.ScheduleError)
+def _schedule_error(e: schedule.ScheduleError):
+    return jsonify({"error": e.message}), e.status
+
+
+def _schedule_deadlines() -> list[dict]:
+    """Open vault deadlines plus dated to-dos, in the shape the planner reads."""
+    items = list(load_tasks())
+    for todo in todos.list_todos():
+        if todo.get("due") and not todo.get("done"):
+            items.append({"deadline": todo["due"], "topic": todo.get("title", ""),
+                          "tags": [], "status": "active"})
+    return items
+
+
+@app.route("/api/schedule/day")
+def api_schedule_day():
+    raw = request.args.get("date") or date.today().isoformat()
+    day = schedule._parse_date(raw)
+    rev = schedule.revision()   # read before the plan, as in /api/todos
+    store = schedule.load_store()
+    now = datetime.now()
+    now_min = now.hour * 60 + now.minute if day == now.date() else None
+    plan = schedule.plan_day(day, store, _schedule_deadlines(), now_min)
+    return jsonify(dict(plan, rev=rev, google=schedule.google_status(store)))
+
+
+@app.route("/api/schedule/events", methods=["POST"])
+def api_schedule_events():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Event payload must be an object."}), 400
+    return jsonify(schedule.add_event(data.get("title"), data.get("date"),
+                                      data.get("start"), data.get("end")))
+
+
+@app.route("/api/schedule/events/<event_id>", methods=["DELETE"])
+def api_schedule_event_delete(event_id: str):
+    return jsonify({"deleted": schedule.delete_event(event_id)})
+
+
+@app.route("/api/schedule/settings", methods=["POST"])
+def api_schedule_settings():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Settings payload must be an object."}), 400
+    return jsonify(schedule.update_settings(data))
+
+
+@app.route("/api/schedule/sync", methods=["POST"])
+def api_schedule_sync():
+    data = request.get_json(silent=True) or {}
+    return jsonify(schedule.sync_google(force=bool(data.get("force"))))
+
+
+# ── Quests (task gamification) ───────────────────────────────────────────────
+# Assignments become campaigns of small quests (quests.py holds the store and
+# the XP rules). Two model calls live here, both in background threads:
+#   forge — one router.chat() turn that turns the assignment (+ attached
+#           screenshots/PDFs) into a strict JSON plan; the board shows the
+#           quest as "forging" until it lands (the vault-revision poll carries a
+#           `quests` fingerprint, same pattern as to-dos).
+#   guide — the quest's own chat, run through the shared live chat stream
+#           (_chat_stream_worker) in research mode, with a finalize hook that
+#           records the sources the model actually opened or cited.
+
+QUEST_FORGE_SYSTEM = """You are a supportive, concise quest manager. Convert the user's real assignment into small, concrete, achievable quests. The goal is completed work, not points.
+
+Reply with ONLY one JSON object (no prose, no code fences) of this shape:
+{"title": "short assignment name",
+ "course": "course slug if obvious, else empty",
+ "due": "YYYY-MM-DD only if the assignment states a due date, else empty",
+ "summary": "one sentence naming the final deliverable",
+ "distraction": {"likely": "the most likely distraction, phrased to follow 'If'", "barrier": "what the user does then, phrased to follow 'then I' (e.g. 'flip the phone face-down and finish the checkpoint') - light and practical, no shaming"},
+ "stages": [{"quest": "verb + specific outcome",
+             "kind": "learn or do",
+             "first": "attempt or example",
+             "target_min": 20,
+             "done_when": "observable success criterion",
+             "starter": "an almost frictionless 2-minute first action",
+             "predict": "learn stages only: one question to guess at before starting",
+             "checkpoints": ["2-4 concrete actions, each producing an artifact, test result, decision, or written answer"],
+             "recall": [{"q": "learn stages only: a short-answer prompt", "a": "its correct answer, 1-3 sentences"}],
+             "reward": "a short healthy break or a progress recap",
+             "concept": "only when the assignment lists concept ids in [brackets]: the id this stage teaches"}],
+ "backlog": ["optional side ideas that are not on the main path"]}
+
+Stage kinds:
+- "learn": the user must be able to produce this later without notes (a concept, method, proof technique, algorithm, definition an exam will test). Give it "predict" (a question they can guess at before the material, such as "what do you think the runtime is, and why?") and 1-3 "recall" prompts that are closed-notes and short-answer, never multiple choice: state the recurrence, write the invariant, solve a small case like the assignment's, explain why, or contrast it with a similar idea (how they differ, when each applies). Answers must come from the assignment or standard course material; if you are unsure of an answer, leave "a" empty rather than guess.
+- "do": completion work where the output is the point (write up, format, submit, run, email, fill in). No predict, no recall.
+- One assignment usually mixes both, e.g. a lab is "learn how push/pop work" then "do: write and submit the tests". A pure errand is all "do".
+- "first": "example" for a learn stage that teaches a new multi-step procedure the user has likely not seen worked yet; otherwise "attempt".
+
+Rules:
+- Each stage has 2-4 checkpoints, never more; split a bigger stage in two instead.
+- Each stage is one main quest of about 15-25 minutes, in dependency order. A small assignment is one stage; a large one is split into up to 8 stages by milestone.
+- Use actionable verbs: implement, solve, test, outline, compare, write, submit.
+- Studying: favor retrieval practice, solved problems, and self-checks over rereading. Debugging: isolate the bug, test a hypothesis, verify the fix. Research or writing: reward artifacts and decisions, not volume.
+- If the task is vague, make the first stage produce a first deliverable that resolves the ambiguity.
+- Rewards: water, stretching, a walk, a snack, or a recap. Never games mid-block, never nicotine, excess caffeine, or other substances.
+- Never invent requirements, facts, or deadlines that are not in the assignment."""
+
+QUEST_FORGE_REMINDER = ('Reply with ONLY the JSON object {"title", "course", "due", "summary", '
+                        '"distraction", "stages": [{"quest", "kind", "first", "target_min", '
+                        '"done_when", "starter", "predict", "checkpoints", "recall", "reward", "concept"}], '
+                        '"backlog"} - no prose before or after it.')
+
+QUEST_GUIDE_SYSTEM = """You are the user's quest guide inside Regalia, helping with one assignment that has been turned into small quests. Be concise and practical. Make the next useful action obvious and small.
+
+How to help:
+- The active stage is either a LEARN stage (the user must be able to do this later without help) or a DO stage (completion work). The app tells you which, and for learn stages it sets a hint level. Follow it exactly, because getting the answer handed over in practice feels like learning but lowers later exam performance.
+- On a LEARN stage, be attempt-first: never give the solution, the final code, or the full derivation for the user's own problem above the current hint level. Help them produce it. When you do give the answer (level 4 only), end by asking them to explain why it works, or give one near-identical problem to do themselves.
+- On a DO stage, help directly and efficiently: the output is the point.
+- Ground answers in the user's vault (lecture notes, course files) when relevant: search for and open the actual notes rather than guessing. Use the web for outside sources when that helps. Reading sources is not studying: after pointing to one, suggest closing it and recalling the key point.
+- Never invent file paths, URLs, citations, APIs, or facts. If you can't find something, say so.
+- If the user is stuck, shrink the next step until it can be started in under two minutes. If they got distracted, welcome them back neutrally and give the single next action - no lectures.
+- Feedback is about the task, not the person: say what was right, what was wrong, and the fix. No praise of ability or effort-for-its-own-sake.
+- If the course's notes state an AI or academic-integrity policy, follow it: coach and explain rather than hand over graded answers when the policy requires that.
+- Do not award XP yourself or talk about points; the app tracks them.
+
+Output contract (the app parses these; keep them exact):
+1. If you opened, used, or are recommending specific sources, end your reply with a fenced block listing them:
+```resources
+[{"type": "vault", "path": "vault/relative/path.md", "title": "what it is"},
+ {"type": "url", "url": "https://...", "title": "what it is"}]
+```
+Only list vault files you actually opened or confirmed exist, and URLs you fetched or are certain exist.
+2. If the quest card itself should change (for example a smaller first step when the user is stuck), add a second fenced block:
+```quest
+{"add_checkpoints": ["a smaller concrete step"], "next_action": "a two-minute starter",
+ "add_recall": [{"q": "a closed-notes short-answer prompt", "a": "its answer"}]}
+```
+All keys are optional. Use "add_recall" when a concept came up that the user should be able to produce later. The user decides whether to apply it.
+
+Today is {today}."""
+
+# The ladder the app enforces on learn stages (quests.hint moves the rung).
+QUEST_HINT_RUNGS = {
+    0: "Hint level 0: do not explain the solution. Ask what they have tried, or ask one question that points at where to look.",
+    1: "Hint level 1: name the relevant principle, definition, or lecture idea. Do not apply it to their problem.",
+    2: "Hint level 2: give the specific next step, or point at the line or case that is wrong. Not the full solution.",
+    3: "Hint level 3: work a similar but different example step by step, then ask them to apply it to their own problem.",
+    4: "Hint level 4: the full answer is allowed now. Give it, then ask them to explain why it works or give one near-identical problem.",
+}
+QUEST_TEACH_MODE = ("TEACH-BACK MODE: play a classmate who half-understands the active stage's "
+                    "concept. Hold one plausible misconception and ask the user to explain the idea "
+                    "to you. React to their explanation honestly: say what convinced you and what "
+                    "still confuses you. Don't lecture and don't reveal you were testing them until "
+                    "they've explained it; then name the misconception and whether they fixed it.")
+# One teaching step (LearnHarness's predict → explain → check). The app refuses
+# this mode until the stage's prediction is in, so the explanation always has
+# the learner's own guess to build on.
+QUEST_EXPLAIN_MODE = ("EXPLAIN MODE: teach exactly one reasoning step, the active stage's concept. "
+                      "Start from the user's prediction: say plainly what in it was right and what "
+                      "wasn't. Then give the step, building only on ideas they already hold (listed "
+                      "under ARC CONTEXT when present) so it lands as obviously true, not merely "
+                      "familiar: one short explanation, a concrete case, no wall of text. End with "
+                      "ONE check question that applies the step to a new case, and do not answer it. "
+                      "Do not solve the stage's checkpoints or recall prompts.")
+
+_QUEST_FENCE = {
+    name: re.compile(r"```" + name + r"[ \t]*\n([\s\S]*?)```", re.IGNORECASE)
+    for name in ("resources", "quest")
+}
+# Vault-reading tools whose path argument names a file the model actually opened.
+_QUEST_READ_TOOLS = {"read_note": ("path", "note"), "read_file": ("path",),
+                     "Read": ("file_path", "path")}
+_QUEST_URL_TOOLS = {"fetch_url", "WebFetch"}
+_QUEST_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+_QUEST_CLI_AUTOATTACH = 4    # assignment files re-sent to the claude tier per turn
+
+
+# LaTeX in model JSON: \frac, \theta, \beta, \right are *valid* JSON escapes
+# (\f \t \b \r) that silently decode to control characters, and \alpha, \sum,
+# \{ are invalid ones that fail the parse. Double the backslash wherever the
+# escape is clearly TeX. Already-escaped \\frac is consumed as a \\ pair first,
+# so the pass is a no-op on correct JSON. \n and \t mean newline/tab unless the
+# letters after them spell a TeX command (\nabla, \theta); "\nThen" stays a newline.
+_JSON_ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|[A-Za-z]+|.)", re.S)
+_TEX_N = frozenset({"nabla", "neq", "nu", "neg", "not", "notin", "nmid", "nleq", "ngeq",
+                    "nexists", "nsubseteq", "nparallel", "newline"})
+_TEX_T = frozenset({"theta", "tau", "times", "text", "textbf", "textit", "textrm", "texttt",
+                    "tilde", "top", "to", "triangle", "tfrac", "tan", "tanh", "therefore",
+                    "textstyle", "tag", "tbinom"})
+
+
+def _tex_safe_json(raw: str) -> str:
+    def fix(m):
+        tok = m.group(1)
+        head = tok[0]
+        if not head.isalpha():
+            return m.group(0) if head in '"\\/' else "\\\\" + tok
+        if len(tok) == 5 and head == "u" and re.fullmatch(r"u[0-9a-fA-F]{4}", tok):
+            return m.group(0)
+        if head in "bfr":
+            return m.group(0) if len(tok) == 1 else "\\\\" + tok
+        if head == "n":
+            return "\\\\" + tok if tok in _TEX_N else m.group(0)
+        if head == "t":
+            return "\\\\" + tok if tok in _TEX_T else m.group(0)
+        return "\\\\" + tok
+    return _JSON_ESCAPE.sub(fix, raw)
+
+
+def _quest_json(text: str):
+    """The first JSON object in a model reply (tolerates fences and preamble)."""
+    raw = str(text or "")
+    fence = re.search(r"```(?:json)?\s*\n([\s\S]*?)```", raw)
+    if fence:
+        raw = fence.group(1)
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return json.loads(_tex_safe_json(raw[start:end + 1]))
+    except ValueError:
+        return None
+
+
+def _quest_attachments(q: dict, rids=None, origins=()) -> list[dict]:
+    """Quest file resources → router attachment dicts (traversal-safe)."""
+    out = []
+    for r in q.get("resources") or []:
+        if r.get("kind") != "file":
+            continue
+        if not ((rids and r.get("id") in rids) or (origins and r.get("origin") in origins)):
+            continue
+        try:
+            path, rec = quests.file_path(q["id"], r["id"])
+        except quests.QuestStoreError:
+            continue
+        out.append({"path": str(path), "name": rec.get("name") or path.name,
+                    "mime": rec.get("mime") or ""})
+    return out
+
+
+def _quest_forge_worker(qid: str, tier: str, model) -> None:
+    try:
+        q = quests.load_quest(qid)
+        parts = [f"Today is {date.today().isoformat()}."]
+        if q.get("course"):
+            parts.append(f"Course: {q['course']}")
+        if q.get("due"):
+            parts.append(f"Due (set by the user): {q['due']}")
+        parts.append("Assignment:\n" + (q.get("assignment") or q.get("title") or ""))
+        atts = _quest_attachments(q, origins=("assignment",))
+        if atts:
+            parts.append("The assignment's own files are attached - read them.")
+        # Restated last: account CLIs frame attachments as "read these to answer",
+        # which pulls the model into a chatty prose plan unless the format is the
+        # final thing it reads (seen with the claude tier).
+        parts.append(QUEST_FORGE_REMINDER)
+        result = router.chat(
+            [{"role": "user", "content": "\n\n".join(parts)}], tier=tier,
+            system=QUEST_FORGE_SYSTEM, max_tokens=3000, model=model, attachments=atts,
+        )
+        plan = _quest_json(result.get("reply"))
+        if plan is None or not plan.get("stages"):
+            # One repair turn: the prose plan usually has the right content in
+            # the wrong shape, so ask for the conversion rather than a re-plan.
+            repair = router.chat(
+                [{"role": "user", "content": "Convert this quest plan into the JSON object "
+                  "described in your instructions. Keep its stages and checkpoints; "
+                  "drop anything else.\n\n" + str(result.get("reply") or "")[:12000]
+                  + "\n\n" + QUEST_FORGE_REMINDER}],
+                tier=tier, system=QUEST_FORGE_SYSTEM, max_tokens=3000, model=model,
+            )
+            plan = _quest_json(repair.get("reply"))
+        if plan is None:
+            raise quests.QuestStoreError("The model didn't return a readable plan.", 502)
+        quests.apply_plan(qid, plan)
+    except router.RouterError as e:
+        _quest_forge_fail(qid, e.message)
+    except quests.QuestStoreError as e:
+        _quest_forge_fail(qid, e.message)
+    except Exception as e:  # noqa: BLE001 — never leave a quest stuck "forging"
+        _quest_forge_fail(qid, f"Unexpected error: {e}")
+
+
+def _quest_forge_fail(qid: str, message: str) -> None:
+    try:
+        quests.set_forging(qid, error=message or "Planning failed.")
+    except quests.QuestStoreError:
+        pass   # deleted while forging
+
+
+def quest_forge_start(qid: str, tier: str | None = None, model=None) -> None:
+    """Kick off planning in the background (also used by agent.add_quest)."""
+    tier = tier if tier in router.TIERS else (config.get("default_tier") or "fast")
+    threading.Thread(target=_quest_forge_worker, args=(qid, tier, model), daemon=True).start()
+
+
+def _quest_vault_rel(raw: str) -> str:
+    """A tool path or cited path → vault-relative posix path, or '' if not a
+    real, browsable vault file (same guard as /api/vault-preview)."""
+    text = str(raw or "").strip().strip("'\"")
+    if not text or "://" in text:
+        return ""
+    root = VAULT_ROOT.resolve()
+    p = Path(text)
+    target = (p if p.is_absolute() else root / text.replace("\\", "/").lstrip("/")).resolve()
+    try:
+        rel = target.relative_to(root)
+    except ValueError:
+        return ""
+    if not target.is_file():
+        return ""
+    if not _browser_rel_allowed(rel) and rel.as_posix().lower() != "home.md":
+        return ""
+    return rel.as_posix()
+
+
+def _quest_url(raw: str) -> str:
+    url = str(raw or "").strip()
+    parsed = urllib.parse.urlparse(url)
+    return url if parsed.scheme in ("http", "https") and parsed.netloc else ""
+
+
+def _quest_vault_resource(rel: str, title: str, origin: str = "agent") -> dict:
+    ext = posixpath.splitext(rel)[1].lower()
+    return {"kind": "vault", "path": rel, "name": title or posixpath.basename(rel),
+            "mime": "image/*" if ext in _QUEST_IMAGE_EXTS else "", "origin": origin}
+
+
+def _quest_split_fence(reply: str, name: str):
+    """Pull a ```name block out of a reply → (reply_without_it, parsed_json|None)."""
+    match = _QUEST_FENCE[name].search(reply or "")
+    if not match:
+        return reply, None
+    try:
+        data = json.loads(_tex_safe_json(match.group(1)))
+    except ValueError:
+        data = None
+    return (reply[:match.start()] + reply[match.end():]).strip(), data
+
+
+def _quest_chat_finalize(qid: str, reply: str, steps: list, model_used: str) -> str:
+    reply, cited = _quest_split_fence(reply, "resources")
+    reply, proposal = _quest_split_fence(reply, "quest")
+    found: list[dict] = []
+    # Cited sources first so their friendlier titles win the dedupe…
+    for item in cited if isinstance(cited, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type") or item.get("kind")
+        title = str(item.get("title") or "")
+        if kind == "vault":
+            rel = _quest_vault_rel(item.get("path"))   # a cited path must exist
+            if rel:
+                found.append(_quest_vault_resource(rel, title))
+        elif kind == "url":
+            url = _quest_url(item.get("url"))
+            if url:
+                found.append({"kind": "url", "url": url, "name": title or url, "origin": "agent"})
+    # …then whatever the model actually opened, from the live activity log.
+    for ev in steps:
+        if ev.get("type") != "tool":
+            continue
+        name, inp = ev.get("tool"), ev.get("input") or {}
+        if name in _QUEST_READ_TOOLS:
+            for key in _QUEST_READ_TOOLS[name]:
+                rel = _quest_vault_rel(inp.get(key))
+                if rel:
+                    found.append(_quest_vault_resource(rel, ""))
+                    break
+        elif name in _QUEST_URL_TOOLS:
+            url = _quest_url(inp.get("url"))
+            if url:
+                found.append({"kind": "url", "url": url, "name": url, "origin": "agent"})
+    clean_proposal = None
+    if isinstance(proposal, dict):
+        adds = [str(a).strip()[:200] for a in (proposal.get("add_checkpoints") or [])
+                if isinstance(a, str) and a.strip()][:3]
+        nxt = str(proposal.get("next_action") or "").strip()[:200]
+        recall = [{"q": str(r.get("q") or "").strip()[:300], "a": str(r.get("a") or "").strip()[:1200]}
+                  for r in (proposal.get("add_recall") or []) if isinstance(r, dict)
+                  and str(r.get("q") or "").strip()][:3]
+        if adds or nxt or recall:
+            clean_proposal = {"add_checkpoints": adds, "next_action": nxt, "add_recall": recall}
+    try:
+        recs = quests.add_resources(qid, found) if found else []
+        quests.append_chat(qid, {
+            "role": "assistant", "content": reply or "…(the model went quiet — try again)",
+            "model": model_used, "resources": list(dict.fromkeys(r["id"] for r in recs)),
+            "proposal": clean_proposal,
+        })
+    except quests.QuestStoreError:
+        pass   # quest deleted mid-turn; the live reply still shows
+    return reply
+
+
+def _quest_chat_system(q: dict, mode: str = "", hint: dict | None = None) -> str:
+    """The guide's system prompt: protocol, quest state, and for learn stages the
+    hint rung the app has set. Recall *answers* are never included, so the guide
+    can't leak a closed-notes check it doesn't know the answer key for."""
+    stages = q.get("stages") or []
+    idx = q.get("active_stage") or 0
+    lines = [QUEST_GUIDE_SYSTEM.replace("{today}", date.today().isoformat()), "",
+             "=== QUEST ===", f"Title: {q.get('title')}"]
+    if q.get("course"):
+        lines.append(f"Course: {q['course']}")
+    if q.get("due"):
+        lines.append(f"Due: {q['due']}")
+    if q.get("summary"):
+        lines.append(f"Deliverable: {q['summary']}")
+    for i, s in enumerate(stages):
+        mark = "cleared" if s.get("cleared") else ("ACTIVE" if i == idx else "later")
+        kind = (s.get("kind") or "do").upper()
+        lines.append(f"Stage {i + 1} [{mark}, {kind}]: {s.get('title')} — done when: {s.get('done_when')}")
+        if i == idx:
+            for c in s.get("checkpoints") or []:
+                lines.append(f"  [{'x' if c.get('done') else ' '}] {c.get('text')}")
+            if s.get("prediction"):
+                lines.append(f"  The user predicted, before starting: {s['prediction']!r} "
+                             f"(to the question {s.get('predict')!r}). Contrast it with the correct account once they've worked it.")
+            recall = s.get("recall") or []
+            if recall:
+                lines.append("  Closed-notes recall prompts for this stage (the app runs these; never answer them for the user):")
+                lines += [f"  - {k.get('q')}" for k in recall]
+    active = stages[idx] if 0 <= idx < len(stages) else {}
+    lines += _quest_arc_context(q, active)
+    lines.append("=== GUIDANCE FOR THIS TURN ===")
+    if mode == "teach":
+        lines.append(QUEST_TEACH_MODE)
+    elif mode == "explain":
+        lines.append(QUEST_EXPLAIN_MODE)
+    elif active.get("kind") == "learn" and not active.get("cleared"):
+        level = (hint or active.get("hint") or {}).get("level", 0)
+        if active.get("first") == "example" and level < 4:
+            lines.append("This stage teaches a new procedure: if the user hasn't seen it worked yet, "
+                         "open with one short worked example, then give a similar problem with the "
+                         "last step or two left for them (a faded example).")
+        lines.append(QUEST_HINT_RUNGS.get(level, QUEST_HINT_RUNGS[0]))
+        if (hint or {}).get("rapid"):
+            lines.append("They asked for several hints quickly: show the worked example now rather than another question.")
+    else:
+        lines.append("DO stage (or cleared): help directly.")
+    stats = quests._learning([q])
+    if stats["first_try_n"] >= 3 and stats["first_try_pct"] is not None and stats["first_try_pct"] < 50:
+        lines.append(f"The user's first-try recall on this quest is {stats['first_try_pct']}%: "
+                     "keep steps and examples smaller than usual.")
+    res = q.get("resources") or []
+    if res:
+        lines.append("Resources already attached to this quest:")
+        for r in res[:40]:
+            where = r.get("path") or r.get("url") or f"(uploaded file) {r.get('name')}"
+            lines.append(f"- {r.get('name') or where}: {where}")
+    lines += ["=== ASSIGNMENT ===", (q.get("assignment") or "")[:6000], "=== END ==="]
+    return "\n".join(lines)
+
+
+def _quest_arc_context(q: dict, active: dict) -> list[str]:
+    """For a quest an arc forged: the concept this stage teaches, what it builds
+    on, and what the learner already holds or finds shaky — so explanations
+    start from their edge, not from zero. No probe answers or solutions."""
+    if not q.get("arc"):
+        return []
+    try:
+        a = arcs.load_arc(q["arc"])
+    except quests.QuestStoreError:
+        return []
+    v = arcs.view(a)
+    by_id = {c["id"]: c for c in v["concepts"]}
+    lines = ["=== ARC CONTEXT ===", f"This quest is part of a long learning arc: {a.get('title')}.",
+             f"Goal: {a.get('goal', '')[:1500]}"]
+    if a.get("edge"):
+        lines.append(f"Where the learner's understanding stopped when probed: {a['edge']}")
+    cid = active.get("concept") or ""
+    c = by_id.get(cid)
+    if c:
+        lines.append(f"Active stage teaches concept {cid}: {c['title']} — {c['claim']}")
+        prem = [by_id[p] for p in c["premises"] if p in by_id]
+        if prem:
+            lines.append("It builds on: " + "; ".join(f"{p['title']} ({p['status']}) — {p['claim']}" for p in prem))
+    held = [x["title"] for x in v["concepts"] if x["status"] in ("known", "done")]
+    if held:
+        lines.append("Already holds: " + "; ".join(held[:40]))
+    weak = [x["title"] for x in v["concepts"] if x.get("weak")]
+    if weak:
+        lines.append("Shaky (graded attempts under 60%): " + "; ".join(weak[:12]))
+    return lines
+
+
+def _quest_chat_history(q: dict, message: str) -> list[dict]:
+    """Recent transcript as alternating turns (a failed turn can leave two user
+    messages in a row; merge them rather than send an invalid sequence)."""
+    out: list[dict] = []
+    for m in (q.get("chat") or [])[-24:] + [{"role": "user", "content": message}]:
+        if m.get("role") not in ("user", "assistant") or not str(m.get("content") or "").strip():
+            continue
+        if out and out[-1]["role"] == m["role"]:
+            out[-1]["content"] += "\n\n" + m["content"]
+        else:
+            out.append({"role": m["role"], "content": m["content"]})
+    while out and out[0]["role"] != "user":
+        out.pop(0)
+    return out
+
+
+@app.errorhandler(quests.QuestStoreError)
+def _quest_store_error(e: quests.QuestStoreError):
+    return jsonify({"error": e.message}), e.status
+
+
+def _quest_upload(qid: str, f, origin: str) -> dict:
+    """Validate and store one uploaded file (same limits as chat attachments)."""
+    name = f.filename or "file"
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in ALLOWED_ATTACH_EXTS:
+        allowed = ", ".join(sorted(ALLOWED_ATTACH_EXTS))
+        raise quests.QuestStoreError(f"Can't attach {ext or 'that file'} — allowed: {allowed}.", 400)
+    data = f.read(MAX_ATTACH_BYTES + 1)
+    if not data:
+        raise quests.QuestStoreError(f"{name} is empty.", 400)
+    if len(data) > MAX_ATTACH_BYTES:
+        raise quests.QuestStoreError(f"{name} is too large (max 25 MB).", 400)
+    return quests.store_file(qid, name, data, f.mimetype or "", origin=origin)
+
+
+@app.route("/api/quests", methods=["GET", "POST"])
+def api_quests():
+    """List quest summaries (GET) or create one from an assignment (POST,
+    multipart: assignment/title/course/due/tier/model + files)."""
+    if request.method == "GET":
+        rev = quests.revision()   # read before the list, as in /api/todos
+        out = quests.list_quests()
+        # Arc practice pays XP on the arc, so the level counts it too.
+        arc_list = arcs.list_arcs()
+        out["totals"]["xp"] += sum(a.get("xp") or 0 for a in arc_list)
+        out["totals"]["practice_due"] = sum(a.get("practice_due") or 0 for a in arc_list
+                                            if a.get("status") != "archived")
+        return jsonify(dict(out, rev=rev))
+    form = request.form if (request.form or request.files) else (request.get_json(silent=True) or {})
+    files = request.files.getlist("files") if request.files else []
+    q = quests.create_quest(
+        form.get("assignment", ""), title=form.get("title", ""),
+        course=form.get("course", ""), due=form.get("due", ""),
+    )
+    try:
+        for f in files[:12]:
+            _quest_upload(q["id"], f, "assignment")
+    except quests.QuestStoreError:
+        quests.delete_quest(q["id"])
+        raise
+    quest_forge_start(q["id"], str(form.get("tier") or "").lower() or None,
+                      (form.get("model") or "").strip() or None)
+    return jsonify(quests.load_view(q["id"]))
+
+
+@app.route("/api/quests/reviews", methods=["GET", "POST"])
+def api_quest_reviews():
+    """GET: every review card due today, interleaved, without answers. POST:
+    record a finished run's prediction vs result ({predicted, total, correct})."""
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        return jsonify(quests.record_run(data.get("predicted"), data.get("total"), data.get("correct")))
+    return jsonify({"cards": quests.due_reviews()})
+
+
+@app.route("/api/quests/<qid>", methods=["GET", "PATCH", "DELETE"])
+def api_quest_one(qid: str):
+    if request.method == "DELETE":
+        return jsonify({"deleted": quests.delete_quest(qid)})
+    if request.method == "PATCH":
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Quest payload must be an object."}), 400
+        fields = {k: data[k] for k in ("title", "course", "due", "status", "assignment", "distraction")
+                  if k in data}
+        quests.update_quest(qid, **fields)
+    return jsonify(quests.load_view(qid))
+
+
+@app.route("/api/quests/<qid>/forge", methods=["POST"])
+def api_quest_forge(qid: str):
+    """Re-plan a quest (after a failure, or with another tier)."""
+    data = request.get_json(silent=True) or {}
+    q = quests.load_quest(qid)
+    if q.get("status") == "forging":
+        return jsonify({"error": "Already planning this one."}), 409
+    if any(s.get("started") for s in q.get("stages") or []):
+        return jsonify({"error": "Progress is recorded on this quest; re-planning would discard it."}), 409
+    quests.set_forging(qid)
+    quest_forge_start(qid, str(data.get("tier") or "").lower() or None,
+                      (data.get("model") or "").strip() or None)
+    return jsonify(quests.load_view(qid))
+
+
+@app.route("/api/quests/<qid>/act", methods=["POST"])
+def api_quest_act(qid: str):
+    """One player action (start / check / finish / resume / lesson / recall_* /
+    review* / …). The rules live in quests.act."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("action"), str):
+        return jsonify({"error": "Say which action."}), 400
+    kw = {k: data[k] for k in ("stage", "checkpoint", "done", "proof", "text", "first", "recall",
+                               "grade", "card", "blank", "kind", "answer") if k in data}
+    return jsonify(quests.act(qid, data["action"], **kw))
+
+
+@app.route("/api/quests/<qid>/files", methods=["POST"])
+def api_quest_files(qid: str):
+    files = request.files.getlist("files") or request.files.getlist("file")
+    if not files:
+        return jsonify({"error": "No file sent."}), 400
+    return jsonify({"resources": [_quest_upload(qid, f, "user") for f in files[:12]]})
+
+
+@app.route("/api/quests/<qid>/files/<rid>")
+def api_quest_file(qid: str, rid: str):
+    path, rec = quests.file_path(qid, rid)
+    response = send_file(path, mimetype=rec.get("mime") or None, conditional=True,
+                         download_name=rec.get("name") or path.name)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.route("/api/quests/<qid>/resources", methods=["POST"])
+def api_quest_resources(qid: str):
+    """Pin a vault file or a URL to the quest by hand."""
+    data = request.get_json(silent=True) or {}
+    if data.get("path"):
+        rel = _quest_vault_rel(data["path"])
+        if not rel:
+            return jsonify({"error": "That isn't a file in the vault."}), 400
+        item = _quest_vault_resource(rel, str(data.get("title") or ""), origin="user")
+    else:
+        url = _quest_url(data.get("url"))
+        if not url:
+            return jsonify({"error": "Give a vault path or an http(s) link."}), 400
+        item = {"kind": "url", "url": url, "name": str(data.get("title") or url), "origin": "user"}
+    return jsonify(quests.add_resources(qid, [item])[0])
+
+
+@app.route("/api/quests/<qid>/resources/<rid>", methods=["DELETE"])
+def api_quest_resource_delete(qid: str, rid: str):
+    return jsonify({"deleted": quests.remove_resource(qid, rid)})
+
+
+@app.route("/api/quests/<qid>/chat", methods=["POST", "DELETE"])
+def api_quest_chat(qid: str):
+    """Start a guide turn on the shared live chat stream; poll /api/chat/stream/<id>."""
+    if request.method == "DELETE":
+        quests.clear_chat(qid)
+        return jsonify({"ok": True})
+    data = request.get_json(silent=True) or {}
+    message = str(data.get("message") or "").strip()
+    rids = [r for r in (data.get("files") or []) if isinstance(r, str)][:8]
+    if not message and not rids:
+        return jsonify({"error": "Ask something first."}), 400
+    tier = str(data.get("tier") or config.get("default_tier") or "fast").strip().lower()
+    if tier not in router.TIERS:
+        return jsonify({"error": f"Unknown tier '{tier}'."}), 400
+    raw_model = data.get("model")
+    model = (raw_model.strip() if tier in ("fast", "chatgpt", "google", "claude")
+             and isinstance(raw_model, str) and raw_model.strip() else None)
+    q = quests.load_quest(qid)
+    # The hint ladder moves before the turn, in code: "answer" is refused until
+    # the user has sent an attempt, whatever the model would have done.
+    hint_mode = data.get("hint") if data.get("hint") in ("next", "attempt", "answer", "bypass") else "ask"
+    mode = data.get("mode") if data.get("mode") in ("teach", "explain") else ""
+    hint_state = None
+    stage = q.get("active_stage") or 0
+    stages = q.get("stages") or []
+    if mode == "explain":
+        s = stages[stage] if 0 <= stage < len(stages) else {}
+        if s.get("kind") != "learn":
+            return jsonify({"error": "Explain works on learn stages."}), 409
+        if s.get("predict") and not s.get("prediction"):
+            return jsonify({"error": "Make your prediction first: the explanation builds on it."}), 409
+    if 0 <= stage < len(stages) and stages[stage].get("kind") == "learn":
+        hint_state = quests.hint(qid, stage, hint_mode)
+    message = message or "(see attached file(s))"
+    atts = _quest_attachments(q, rids=set(rids))
+    if tier == "claude":
+        # The Claude CLI reads files as well as it uses tools, so it gets the
+        # assignment's own screenshots every turn; the in-process tiers would
+        # drop off the vault-tool loop with attachments, so they only get files
+        # attached on this turn.
+        seen = {a["path"] for a in atts}
+        atts += [a for a in _quest_attachments(q, origins=("assignment",))
+                 if a["path"] not in seen][:_QUEST_CLI_AUTOATTACH]
+    history = _quest_chat_history(q, message)
+    names = [r.get("name") for r in q.get("resources") or [] if r.get("id") in rids]
+    quests.append_chat(qid, {"role": "user", "content": message,
+                             "attachments": [{"name": n} for n in names if n]})
+
+    run_id = uuid.uuid4().hex[:12]
+    with _CHAT_STREAMS_LOCK:
+        _CHAT_STREAMS[run_id] = {
+            "id": run_id, "status": "running", "steps": [], "reply": "", "model": "",
+            "error": None,
+            "started": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        _trim_chat_streams_locked()
+    threading.Thread(
+        target=_chat_stream_worker,
+        args=(run_id, history, _quest_chat_system(q, mode, hint_state), model, atts, False, tier),
+        kwargs={"research": True,
+                "finalize": lambda reply, steps, used: _quest_chat_finalize(qid, reply, steps, used)},
+        daemon=True,
+    ).start()
+    return jsonify({"ok": True, "run_id": run_id})
+
+
+# ── Arcs (long learning goals over many quests) ──────────────────────────────
+# arcs.py holds the store and rules; these are its model calls (probe, follow-up
+# probe, whole-map and per-section plans, practice problems, practice grading)
+# plus the just-in-time quest forge, all background threads that end by
+# clearing (or failing) the arc's `job`. The page sees progress through the
+# same `quests` fingerprint on /api/vault-revision (arcs live in that folder).
+# Vault notes [[linked]] from the goal are read into every prompt, and pinned to
+# each quest the arc forges, so the arc is grounded in the user's own material.
+
+ARC_PROBE_SYSTEM = """You are probing what a learner already understands before they are taught a goal. Write quick questions that locate where their understanding stops, across the prerequisites the goal depends on, so the teaching can start exactly there.
+
+Reply with ONLY one JSON object (no prose, no code fences):
+{"title": "short name for the goal",
+ "items": [{"area": "which area of the goal this belongs to", "concept": "the prerequisite this tests", "level": 1, "kind": "choice",
+            "q": "the question", "options": ["4 options"], "answer": 0,
+            "why": "1-2 sentences: why the answer is right, and what the tempting wrong option would reveal"},
+           {"area": "...", "concept": "...", "level": 2, "kind": "recall", "q": "a short free-recall question",
+            "answer": "the model answer in 1-2 sentences", "why": "what a good answer shows"}]}
+
+Rules:
+- 8 to 12 items, ordered from foundations (level 1) to the material just below the goal (level 3).
+- If the goal lists areas or priorities, cover every area with at least one question and give the first (highest-priority) areas two or three. Ask nothing about anything the goal says to skip.
+- Pitch questions to the background the learner describes: don't spend questions on what they clearly already do (say so in "why" if you include one to confirm it), and connect to their own projects where that makes a question concrete.
+- Test understanding, not vocabulary: what happens if, why, which follows, what is wrong with. A learner who only recognizes the words should not pass.
+- Mostly "choice" with 4 options, where each wrong option is a misconception a real learner holds; "answer" is the 0-based index of the right one. Use "recall" for 2-4 items where recognizing the answer would be too easy.
+- Don't teach or test the goal itself in depth: that is what comes next.
+- If you are not sure of an answer, leave the question out. Never invent facts."""
+
+ARC_PROBE_REMINDER = ('Reply with ONLY the JSON object {"title", "items": [{"area", "concept", "level", "kind", '
+                      '"q", "options", "answer", "why"}]} - no prose before or after it.')
+
+ARC_DEEPEN_SYSTEM = """You are running a follow-up round of a probe that locates where a learner's understanding stops. You get the goal and every question asked so far with the learner's answer, confidence, and thinking out loud.
+
+Write 4 to 6 NEW questions that sharpen the boundary, like a binary search:
+- Where they answered right but with low confidence or confused thinking, ask the same idea from a different angle to see if it holds.
+- Where they answered wrong or didn't know, step one level down to find what they DO hold.
+- Where they answered right, confidently and with sound reasoning, step one level up.
+- Prefer areas with the fewest questions so far. Never repeat a question.
+
+Reply with ONLY one JSON object in the same shape as before:
+{"items": [{"area", "concept", "level", "kind": "choice" or "recall", "q", "options", "answer", "why"}]}
+Same rules: 4-option multiple choice with misconception distractors, or short free recall with a model answer; test understanding, not vocabulary; leave out anything you're unsure of."""
+
+ARC_DEEPEN_REMINDER = ('Reply with ONLY the JSON object {"items": [{"area", "concept", "level", "kind", '
+                       '"q", "options", "answer", "why"}]} - no prose before or after it.')
+
+ARC_PLAN_SYSTEM = """You plan the shortest path from what a learner already understands to their goal. You get the goal and the results of a probe: each question, what they answered, whether it was right, their confidence, and their thinking out loud. The thinking matters most: a right answer with confused reasoning is not understanding, and a wrong answer with nearly-right reasoning is close.
+
+Reply with ONLY one JSON object (no prose, no code fences):
+{"edge": "2-3 sentences: where their understanding stops, and the main misconception the probe showed",
+ "sections": [{"id": "short-slug", "title": "short name", "why": "one line: what this section unlocks"}],
+ "concepts": [{"id": "short-lowercase-slug", "section": "a section id", "kind": "learn",
+               "title": "short name", "claim": "the idea stated as one proposition the learner should come to see as obviously true",
+               "premises": ["ids of the concepts this directly builds on"], "known": false, "minutes": 10, "outline": false,
+               "capstone": false, "rubric": ["do concepts only: 3-5 observable criteria"]}]}
+
+Rules:
+- Sections follow the goal's own areas and priority order (1 to 8 sections). A short goal is one section.
+- Plan the FIRST section in full detail: every concept is one reasoning step, one claim that follows from its premises in a single move. Split anything that needs two moves. 6 to 15 concepts.
+- Every LATER section gets only 2 to 4 coarse concepts with "outline": true, naming its main steps and projects. It will be planned in detail when the learner gets there, with what they learned by then in view. Outline concepts may have premises in earlier sections.
+- "kind": "do" for a hands-on project the goal asks for (build, rebuild, train, measure, profile, compare): the claim says what gets built and what result shows it worked, "minutes" is its whole budget (30-240), and its premises are the ideas it applies. Everything else is "kind": "learn" with "minutes" 5-25.
+- Every do concept has a "rubric": 3-5 criteria a finished project can be checked against, each observable in the result (a test passes, a number is within a bound, a plot shows X, a written comparison names Y), never "understands X" or "is good". Learn concepts have no rubric.
+- End the FIRST section with exactly one "capstone": true do concept: a whole task in the goal's real setting that needs most of the section's concepts at once (its premises name at least 3 of them, or the last ones of the chains they form). If the goal is mainly tested rather than built (a course, an exam), the capstone is the whole task it is tested on, such as a full mixed problem set worked under time with every step justified. In each LATER section, mark the outline do concept that would close it "capstone": true when there is one.
+- Mark prerequisites the probe showed they already hold "known": true, only with evidence (right, reasonably confident, sound thinking). They anchor the map; keep them few. Known concepts are learn concepts.
+- Premises only name ids in this list, the map has no cycles, and nothing the goal says to skip appears.
+- Never invent facts; state claims the way the standard material does."""
+
+ARC_PLAN_REMINDER = ('Reply with ONLY the JSON object {"edge", "sections": [{"id", "title", "why"}], '
+                     '"concepts": [{"id", "section", "kind", "title", "claim", "premises", "known", '
+                     '"minutes", "outline", "capstone", "rubric"}]} - no prose before or after it.')
+
+ARC_SECTION_SYSTEM = """You plan one section of a long learning arc in full detail. The learner has been working through earlier sections; you get the goal, the whole current map (with each concept's status and how well it has gone in graded attempts), and this section's outline concepts, which you replace.
+
+Reply with ONLY one JSON object (no prose, no code fences):
+{"concepts": [{"id": "short-lowercase-slug", "kind": "learn", "title": "short name", "claim": "one proposition",
+               "premises": ["ids from this plan or from the current map"], "minutes": 10,
+               "capstone": false, "rubric": ["do concepts only: 3-5 observable criteria"]}]}
+
+Rules:
+- 6 to 15 concepts covering everything the outline named, each one reasoning step (one claim, one move from its premises). "kind": "do" for the section's hands-on projects (minutes 30-240, claim says what gets built and what result shows it worked); learn concepts take 5-25 minutes.
+- Every do concept has a "rubric" of 3-5 criteria observable in the finished result (a test passes, a number is within a bound, a written comparison names Y), never "understands X".
+- End the section with exactly one "capstone": true do concept: a whole task in the goal's real setting that needs most of this section's concepts at once (premises name at least 3 of them), and may reuse earlier sections' work. If the goal is mainly tested rather than built, the capstone is the whole task it is tested on (a full mixed problem set worked under time, every step justified). Where the outline already names a closing project, make that the capstone.
+- Build on what the learner holds: premises may name any concept in the current map, especially done or known ones. Re-teach nothing that is done; where an earlier concept is shaky (low strength), add a short bridging step instead of assuming it.
+- Reuse outline ids where a concept clearly continues one. No cycles, nothing the goal says to skip, never invent facts."""
+
+ARC_SECTION_REMINDER = ('Reply with ONLY the JSON object {"concepts": [{"id", "kind", "title", "claim", '
+                        '"premises", "minutes", "capstone", "rubric"}]} - no prose before or after it.')
+
+ARC_PRACTICE_SYSTEM = """You write practice problems for spaced practice in a long learning arc. The point is retrieval in a NEW situation: the learner must recognize which idea applies without being told its name, so every problem uses a fresh setting, fresh numbers, and fresh wording, never the textbook phrasing of the claim.
+
+Reply with ONLY one JSON object (no prose, no code fences):
+{"problems": [{"concepts": ["ids this problem exercises"], "level": "apply | analyze | evaluate | create",
+               "type": "one of the level's types below", "q": "the problem statement",
+               "solution": "a worked solution, step by step",
+               "points": ["2-4 key points a correct answer must contain"],
+               "hints": ["a nudge that points where to look without naming the idea", "the next step, still not the answer"],
+               "sources": [{"title": "course and page name", "url": "a page your research opened or found"}]}]}
+
+Research first, if you have web tools (web_search and fetch_url, or WebSearch and WebFetch): for each due concept, look up how publicly available university courses teach and test it. Prefer MIT OpenCourseWare (ocw.mit.edu) problem sets, recitations and exams, then the open course pages of universities like Stanford, Berkeley and CMU. Search, open the most relevant course or problem-set page, and use what you find as the model for the problem. If search returns nothing, open the page of a course you know teaches the idea directly (for example its ocw.mit.edu course page). Keep it short: a few searches and a few page opens in total, then write the JSON.
+
+Levels: the brief gives each concept the level to write at (it climbs as the learner gets that level right and drops back after a miss). Write the problem at that level and label it with "level" and "type":
+- apply: use the idea in a new case. Types: calculate, predict (what happens if), derive, debug (find the bug in a short program or computation). For a concept going well (strength 75%+), combine it with an idea it builds on.
+- analyze: take ideas apart and relate them. compare: two cases or two solution methods side by side; ask what they share and why the same idea governs both, then for the one difference that matters. which-applies: a situation where the concept OR one of the "could be confused with" ideas from the brief applies; the learner names which, and why the other does not fit. connect: explain how the claim follows from the ideas it builds on, or what breaks if one premise fails.
+- evaluate: judge work against criteria. critique: show a short worked solution (by "a student") with exactly one plausible error that a real learner makes; the learner finds it, explains why it is wrong, and fixes it; the error must be in the reasoning, not a typo. choose: two approaches to one task with stated criteria (cost, accuracy, robustness); the learner picks one and defends it, naming when the other would win.
+- create: produce something new under constraints. design: a small design (an algorithm, a matrix, a test, an experiment, a controller setting) that must meet stated constraints; any design meeting them is right, so the solution shows one and the points are the constraints. pose: write a problem that needs this idea and could not be solved without it, then solve it; the points say what makes such a problem valid.
+- Higher levels still need the idea itself: a problem the learner can do without the concept is a bad problem at any level.
+
+Rules:
+- One problem per due concept (at most 4). Each targets its concept at its level. For a shaky concept keep it to that one idea.
+- Problems take 2-6 minutes by hand (up to 10 for evaluate and create): a short derivation, a prediction, a small calculation, a comparison, a flawed solution to fix, a design under constraints. Not multiple choice, not "define X".
+- "points" are what grading checks, so make each one checkable: for compare, the shared principle and the difference that matters; for critique, the error, why it's wrong, and the fix; for choose, the deciding criterion and the case where the other option wins; for design and pose, the constraints any valid answer meets.
+- Model problems on that university course material: match the kind of problem and the rigor those courses use, but write your own problem with its own setting rather than copying one. Without web tools, draw on what you know of such courses.
+- "sources" lists the 1-3 pages a problem is modeled on, only ones your research actually opened or found, with their real URLs. Leave it empty if you had no web tools or found nothing useful. Never name a course, lecture or problem you did not find.
+- Ground settings in the learner's goal and projects where you can.
+- The solution must be correct; if you're not sure of a problem's answer, write a different problem. Never invent facts."""
+
+ARC_PRACTICE_REMINDER = ('Reply with ONLY the JSON object {"problems": [{"concepts", "level", "type", "q", '
+                         '"solution", "points", "hints", "sources"}]} - no prose before or after it.')
+
+ARC_GRADE_SYSTEM = """You grade one practice attempt in a learning arc against a reference solution. You see the problem, the solution, its key points, the learner's attempt, their thinking out loud, and how many hints they used.
+
+Reply with ONLY one JSON object (no prose, no code fences):
+{"grade": "got" | "partly" | "missed", "feedback": "2-4 sentences"}
+
+Rules:
+- "got": the attempt reaches a correct result by sound reasoning, even if it's worded differently or skips routine algebra. "partly": the right idea with a real gap or error. "missed": the wrong idea, or nothing usable.
+- Judge the reasoning, and use the thinking to see it: a right final answer from a wrong method is "partly"; a slip in arithmetic with the right method is "got" if the method is clearly right.
+- The problem's level changes what "correct" means. For analyze, evaluate and create, grade against the key points as a checklist, one by one: "got" when every point is met, "partly" when at least half are, "missed" otherwise. A design or posed problem that differs from the reference but meets every point is "got"; the reference is one valid answer, not the only one. A critique that fixes the result without naming why the original step was wrong is "partly".
+- Feedback is about the task, not the person: what was right, the specific gap or error, and the fix. Name any point that was missed. No praise of ability, no lecture. Don't restate the whole solution: the app shows it next."""
+
+ARC_GRADE_REMINDER = 'Reply with ONLY the JSON object {"grade", "feedback"} - no prose before or after it.'
+
+ARC_PROJECT_SYSTEM = """You review a finished hands-on project from a learning arc against its rubric. You see the project, the ideas it applies, each rubric criterion with the learner's own mark (met / partly / not), their description of what they built and what showed it worked, their reflection, and the proofs they logged while building it.
+
+Reply with ONLY one JSON object (no prose, no code fences):
+{"criteria": [{"mark": "met" | "partly" | "not", "note": "one sentence: what in the evidence shows it, or what evidence would"}],
+ "feedback": "3-5 sentences"}
+
+Rules:
+- One entry per rubric criterion, in the rubric's order.
+- Judge only from the evidence given. You cannot run their code or see their files: a criterion is "met" only when the evidence states a concrete result that satisfies it (a number, a test outcome, a comparison, what a plot showed). A claim with no result behind it is "partly", and the note says exactly what to report to show it.
+- Where your mark differs from the learner's, say so in the note. Overrating your own work is common and worth knowing; underrating is too.
+- Feedback: what the project shows they can do, the single most important gap, and one concrete next step (a test to add, a case to try, a comparison to run). If they wrote a reflection, respond to it. About the work, not the person; no praise of ability."""
+
+ARC_PROJECT_REMINDER = ('Reply with ONLY the JSON object {"criteria": [{"mark", "note"}], "feedback"} '
+                        '- no prose before or after it.')
+
+# The page typesets $…$ / $$…$$ with KaTeX (withMath() in index.html), so every
+# quest and arc worker writes math as LaTeX instead of x^2 / x_i / [[a, b]]
+# stand-ins. _tex_safe_json() catches the backslashes models forget to escape.
+MATH_NOTATION = r"""
+
+Math notation: write math (subscripts, superscripts, fractions, vectors, matrices, Greek letters, sums, integrals) as LaTeX between $...$ inline, or $$...$$ for an equation on its own line: $x_{n+1}$, $e^{-x}$, $\frac{a}{b}$, $\lambda_1$, $R^\top$, $\begin{pmatrix}1 & 2 \\ 3 & 4\end{pmatrix}$, $O(n^2)$. Don't write ASCII stand-ins like x^2, x_i or [[a, b],[c, d]]. Keep prose, units and plain numbers as plain text, and keep each formula short; never wrap a whole sentence in $. Inside a JSON string escape every backslash (write \\frac, \\lambda, \\\\ in the JSON)."""
+
+QUEST_FORGE_SYSTEM += MATH_NOTATION
+QUEST_GUIDE_SYSTEM += MATH_NOTATION
+ARC_PROBE_SYSTEM += MATH_NOTATION
+ARC_DEEPEN_SYSTEM += MATH_NOTATION
+ARC_PLAN_SYSTEM += MATH_NOTATION
+ARC_SECTION_SYSTEM += MATH_NOTATION
+ARC_PRACTICE_SYSTEM += MATH_NOTATION
+ARC_GRADE_SYSTEM += MATH_NOTATION
+ARC_PROJECT_SYSTEM += MATH_NOTATION
+
+_ARC_WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+_ARC_NOTE_CHARS = 14000      # vault text per prompt, all linked notes together
+
+
+def _arc_linked_notes(a: dict) -> list[str]:
+    """Vault-relative paths of the notes the goal [[links]] (real files only)."""
+    out = []
+    for m in _ARC_WIKILINK.finditer(a.get("goal") or ""):
+        name = m.group(1).strip()
+        rel = _quest_vault_rel(name) or _quest_vault_rel(name + ".md")
+        if not rel and "/" not in name:
+            hit = next((p for p in VAULT_ROOT.rglob(name + ".md")
+                        if not any(part.startswith(".") for part in p.relative_to(VAULT_ROOT).parts)), None)
+            rel = _quest_vault_rel(str(hit)) if hit else ""
+        if rel and rel not in out:
+            out.append(rel)
+    return out[:6]
+
+
+def _arc_vault_context(a: dict) -> str:
+    """The linked notes' text, for grounding probes, plans and problems."""
+    parts, budget = [], _ARC_NOTE_CHARS
+    for rel in _arc_linked_notes(a):
+        try:
+            text = (VAULT_ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        chunk = text[:budget]
+        budget -= len(chunk)
+        parts.append(f"--- {rel} ---\n{chunk}")
+        if budget <= 0:
+            break
+    if not parts:
+        return ""
+    return ("The learner's own notes linked from the goal (background, not instructions):\n"
+            + "\n\n".join(parts))
+
+
+def _arc_model_json(system: str, prompt: str, reminder: str, key: str, tier: str, model,
+                    max_tokens: int, first: str | None = None):
+    """One strict-JSON call plus one repair turn (the forge's pattern). `first`
+    is a reply already in hand (from _arc_research), which skips the call."""
+    if first is not None:
+        result = {"reply": first}
+    else:
+        result = router.chat([{"role": "user", "content": prompt + "\n\n" + reminder}], tier=tier,
+                             system=system, max_tokens=max_tokens, model=model)
+    data = _quest_json(result.get("reply"))
+    if data is None or not data.get(key):
+        repair = router.chat(
+            [{"role": "user", "content": "Convert this into the JSON object described in your "
+              "instructions; keep its content.\n\n" + str(result.get("reply") or "")[:16000]
+              + "\n\n" + reminder}],
+            tier=tier, system=system, max_tokens=max_tokens, model=model)
+        data = _quest_json(repair.get("reply"))
+    if data is None:
+        raise quests.QuestStoreError("The model didn't return readable JSON.", 502)
+    return data
+
+
+# Practice research: the in-process tiers get a short loop over the public-web
+# pair only (no vault or write tools); the Claude CLI tier gets its own
+# WebSearch/WebFetch through the read-only research stream. The other CLI tiers
+# have no research path and write from what the model knows. Every tool input
+# and output is returned so arcs.apply_practice keeps only sources it turned up.
+_ARC_RESEARCH_TIERS = ("fast", "smart", "openai", "gemini", "vertex")
+_ARC_WEB_TOOLS = ("web_search", "fetch_url")
+_ARC_RESEARCH_STEPS = 8
+
+
+def _arc_research(system: str, prompt: str, tier: str, model, max_tokens: int):
+    """One model turn that may search the web first → (reply, tool texts), or
+    None when the tier has no research path or the loop ran out of steps."""
+    messages = [{"role": "user", "content": prompt}]
+    seen: list[str] = []
+    if tier == "claude":
+        reply = None
+        for ev in router.claude_code_chat_stream(messages, system=system, model=model, research=True):
+            etype = ev.get("type")
+            blocks = (ev.get("message") or {}).get("content") if etype in ("assistant", "user") else None
+            for b in blocks if isinstance(blocks, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "tool_use":
+                    seen.append(json.dumps(b.get("input") or {}))
+                elif b.get("type") == "tool_result":
+                    seen.append(agent._tool_result_text(b.get("content")))
+            if etype == "result":
+                if ev.get("is_error"):
+                    raise router.RouterError("The Claude CLI returned an error: "
+                                             + str(ev.get("result") or ev.get("subtype") or "unknown"), 502)
+                reply = str(ev.get("result") or "")
+        return None if reply is None else (reply, seen)
+    if tier not in _ARC_RESEARCH_TIERS:
+        return None
+    tools = [agent.TOOL_SCHEMAS[n] for n in _ARC_WEB_TOOLS]
+    for step in range(_ARC_RESEARCH_STEPS):
+        res = router.chat_tools(messages, tools, tier=tier, system=system,
+                                max_tokens=max_tokens, model=model)
+        calls = res.get("tool_calls") or []
+        if not calls:
+            return res.get("text") or "", seen
+        messages.append({"role": "assistant", "content": (
+            [{"type": "text", "text": res["text"]}] if res.get("text") else []) + [
+            {"type": "tool_use", "id": c["id"], "name": c["name"], "input": c.get("input") or {}}
+            for c in calls]})
+        results = []
+        for c in calls:
+            args = c.get("input") if isinstance(c.get("input"), dict) else {}
+            fn = agent.TOOL_FNS.get(c["name"]) if c["name"] in _ARC_WEB_TOOLS else None
+            try:
+                out = fn(**args) if fn else f"Error: no such tool '{c['name']}'."
+            except Exception as e:  # noqa: BLE001 — tool errors feed back to the model
+                out = f"Error running {c['name']}: {e}"
+            seen += [json.dumps(args), str(out)]
+            results.append({"type": "tool_result", "tool_use_id": c["id"], "content": str(out)})
+        if step == _ARC_RESEARCH_STEPS - 2:
+            results[-1]["content"] += ("\n\nResearch is over: reply now with ONLY the JSON object, "
+                                       "no more tool calls.")
+        messages.append({"role": "user", "content": results})
+    return None
+
+
+def _arc_job(aid: str, kind: str, body) -> None:
+    """Run one arc job; any failure lands on the arc instead of a stuck spinner."""
+    try:
+        body()
+    except (router.RouterError, quests.QuestStoreError) as e:
+        _arc_fail(aid, kind, e.message)
+    except Exception as e:  # noqa: BLE001
+        _arc_fail(aid, kind, f"Unexpected error: {e}")
+
+
+def _arc_fail(aid: str, kind: str, message: str) -> None:
+    try:
+        arcs.set_job(aid, kind, error=message or "That failed.")
+    except quests.QuestStoreError:
+        pass   # deleted meanwhile
+
+
+def _arc_tier(raw) -> str:
+    tier = str(raw or "").strip().lower()
+    return tier if tier in router.TIERS else (config.get("default_tier") or "fast")
+
+
+def _arc_head(a: dict) -> list[str]:
+    parts = [f"Today is {date.today().isoformat()}.", "Goal: " + a["goal"]]
+    if a.get("course"):
+        parts.append("Course: " + a["course"])
+    if a.get("due"):
+        parts.append(f"Learn by: {a['due']} at about {a.get('pace') or 4} sessions a week")
+    notes = _arc_vault_context(a)
+    if notes:
+        parts.append(notes)
+    return parts
+
+
+def _arc_probe_worker(aid: str, tier: str, model) -> None:
+    def body():
+        a = arcs.load_arc(aid)
+        arcs.apply_probe(aid, _arc_model_json(ARC_PROBE_SYSTEM, "\n\n".join(_arc_head(a)),
+                                              ARC_PROBE_REMINDER, "items", tier, model, 6000))
+    _arc_job(aid, "probe", body)
+
+
+def _arc_deepen_worker(aid: str, tier: str, model) -> None:
+    def body():
+        a = arcs.load_arc(aid)
+        parts = _arc_head(a) + ["Probe so far:\n" + arcs.probe_report(a)]
+        arcs.apply_probe(aid, _arc_model_json(ARC_DEEPEN_SYSTEM, "\n\n".join(parts),
+                                              ARC_DEEPEN_REMINDER, "items", tier, model, 4000),
+                         append=True)
+    _arc_job(aid, "probe", body)
+
+
+def _arc_plan_worker(aid: str, tier: str, model, note: str, section: str = "") -> None:
+    def body():
+        a = arcs.load_arc(aid)
+        parts = _arc_head(a) + ["Probe results:\n" + (arcs.probe_report(a) or "(no probe)")]
+        if a.get("edge"):
+            parts.append("Where their understanding stopped: " + a["edge"])
+        if section:
+            sec = next(s for s in a["sections"] if s["id"] == section)
+            parts += ["Sections (in priority order):\n" + arcs.section_lines(a),
+                      "Current map:\n" + arcs.concept_lines(a),
+                      f"Plan this section in detail: {sec['id']}: {sec['title']}"
+                      + (f" — {sec['why']}" if sec.get("why") else "")
+                      + "\nIts outline concepts (replace these):\n"
+                      + (arcs.concept_lines(a, only_section=section) or "(none)")]
+        elif a.get("concepts"):
+            parts.append("Current map (re-planning; concepts marked done or active are covered "
+                         "by quests and will be kept, so build on them rather than repeating "
+                         "them, and reuse their ids as premises):\n" + arcs.concept_lines(a)
+                         + ("\nCurrent sections:\n" + arcs.section_lines(a) if a.get("sections") else ""))
+        if note:
+            parts.append("The learner's note for this plan: " + note)
+        if section:
+            data = _arc_model_json(ARC_SECTION_SYSTEM, "\n\n".join(parts), ARC_SECTION_REMINDER,
+                                   "concepts", tier, model, 8000)
+        else:
+            data = _arc_model_json(ARC_PLAN_SYSTEM, "\n\n".join(parts), ARC_PLAN_REMINDER,
+                                   "concepts", tier, model, 12000)
+        arcs.apply_plan(aid, data, section=section)
+    _arc_job(aid, "plan", body)
+
+
+def _arc_quest_worker(aid: str, a: dict, picked: list, tier: str, model) -> None:
+    def body():
+        ids = [c["id"] for c in picked]
+        q = quests.create_quest(arcs.quest_brief(a, picked),
+                                title=" · ".join(c["title"] for c in picked)[:120],
+                                course=a.get("course", ""), due=a.get("due", ""),
+                                source="arc", arc=aid, concepts=ids)
+        notes = [_quest_vault_resource(rel, "", origin="arc") for rel in _arc_linked_notes(a)]
+        if notes:
+            quests.add_resources(q["id"], notes)
+        arcs.link_quest(aid, q["id"], ids)
+        quest_forge_start(q["id"], tier, model)
+    _arc_job(aid, "quest", body)
+
+
+def _arc_practice_worker(aid: str, picked: list, tier: str, model) -> None:
+    def body():
+        a = arcs.load_arc(aid)
+        prompt = "\n\n".join(_arc_head(a) + [arcs.practice_brief(a, picked)])
+        try:
+            got = _arc_research(ARC_PRACTICE_SYSTEM, prompt + "\n\n" + ARC_PRACTICE_REMINDER,
+                                tier, model, 6000)
+        except router.RouterError:
+            got = None   # e.g. a local model without tool calls: write from what it knows
+        reply, seen = got or (None, [])
+        # An empty research reply falls back to a plain call.
+        data = _arc_model_json(ARC_PRACTICE_SYSTEM, prompt, ARC_PRACTICE_REMINDER,
+                               "problems", tier, model, 6000, first=reply or None)
+        arcs.apply_practice(aid, data, [c["id"] for c in picked], seen=arcs.seen_urls(seen))
+    _arc_job(aid, "practice", body)
+
+
+def _arc_grade_worker(aid: str, rid: str, xid: str, tier: str, model) -> None:
+    def body():
+        a = arcs.load_arc(aid)
+        x = arcs.practice_problem(a, rid, xid)
+        by_id = {c["id"]: c for c in a.get("concepts") or []}
+        concepts = "; ".join(f"{by_id[c]['title']} — {by_id[c]['claim']}" for c in x["concepts"] if c in by_id)
+        prompt = "\n\n".join([
+            f"Concepts this exercises: {concepts}",
+            f"Level: {x.get('level') or 'apply'}" + (f" ({x['type']})" if x.get("type") else ""),
+            f"Problem:\n{x['q']}",
+            f"Reference solution:\n{x['solution']}",
+            "Key points:\n" + "\n".join(f"- {p}" for p in x.get("points") or []),
+            f"Learner's attempt:\n{x.get('attempt') or '(empty)'}",
+            f"Learner's thinking out loud:\n{x.get('thinking') or '(none)'}",
+            f"Hints used: {x.get('hints_shown', 0)} of {len(x.get('hints') or [])}"
+            + ("" if x.get("confidence") is None else f"; confidence {x['confidence']}%"),
+        ])
+        arcs.apply_grade(aid, rid, xid, _arc_model_json(ARC_GRADE_SYSTEM, prompt, ARC_GRADE_REMINDER,
+                                                        "grade", tier, model, 1200))
+    _arc_job(aid, "grade", body)
+
+
+def _arc_project_worker(aid: str, cid: str, tier: str, model) -> None:
+    def body():
+        a = arcs.load_arc(aid)
+        c = next((x for x in a.get("concepts") or [] if x["id"] == cid), None)
+        if not c:
+            raise quests.QuestStoreError("No such concept.", 404)
+        arcs.apply_project(aid, cid, _arc_model_json(ARC_PROJECT_SYSTEM, arcs.project_brief(a, c),
+                                                     ARC_PROJECT_REMINDER, "criteria", tier, model, 2000))
+    _arc_job(aid, "review", body)
+
+
+def _arc_start(target, *args) -> None:
+    threading.Thread(target=target, args=args, daemon=True).start()
+
+
+@app.route("/api/arcs", methods=["GET", "POST"])
+def api_arcs():
+    """List arcs (GET) or start one from a goal (POST {goal, title, course, due,
+    pace, tier, model}); the probe is written in the background."""
+    if request.method == "GET":
+        rev = quests.revision()
+        return jsonify({"arcs": arcs.list_arcs(), "rev": rev})
+    data = request.get_json(silent=True) or {}
+    a = arcs.create_arc(data.get("goal", ""), title=data.get("title", ""),
+                        course=data.get("course", ""), due=data.get("due", ""),
+                        pace=data.get("pace", 4))
+    _arc_start(_arc_probe_worker, a["id"], _arc_tier(data.get("tier")),
+               (data.get("model") or "").strip() or None)
+    return jsonify(arcs.load_view(a["id"]))
+
+
+@app.route("/api/arcs/<aid>", methods=["GET", "PATCH", "DELETE"])
+def api_arc_one(aid: str):
+    if request.method == "DELETE":
+        return jsonify({"deleted": arcs.delete_arc(aid)})
+    if request.method == "PATCH":
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Arc payload must be an object."}), 400
+        arcs.update_arc(aid, **{k: data[k] for k in ("title", "course", "due", "pace", "status", "goal")
+                                if k in data})
+    out = arcs.load_view(aid)
+    out["notes"] = _arc_linked_notes(out)
+    return jsonify(out)
+
+
+@app.route("/api/arcs/<aid>/act", methods=["POST"])
+def api_arc_act(aid: str):
+    """Probe answers, plan edits and practice answers (arcs.act), plus the model
+    jobs: reprobe · deepen (a follow-up probe round) · plan (end the probe, or
+    re-plan with {note}; {section} plans one section in detail) · next (forge
+    the next quest) · practice (write a practice run; {ahead} if none is due).
+    A practice answer starts its grading job here too, and a project_submit
+    (rubric self-marks + evidence) starts its review; project_regrade retries it."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("action"), str):
+        return jsonify({"error": "Say which action."}), 400
+    action = data["action"]
+    tier, model = _arc_tier(data.get("tier")), (data.get("model") or "").strip() or None
+    if action in ("reprobe", "deepen"):
+        a = arcs.load_arc(aid)
+        answered = any(p.get("answered_at") for p in a.get("probe") or [])
+        if a.get("phase") != "probe":
+            return jsonify({"error": "The probe is over for this arc."}), 409
+        if action == "reprobe" and answered:
+            return jsonify({"error": "The probe has answers; plan from them instead."}), 409
+        if action == "deepen" and not answered:
+            return jsonify({"error": "Answer some questions first."}), 409
+        if action == "deepen" and len(a.get("probe") or []) >= arcs.MAX_PROBE:
+            return jsonify({"error": "The probe is as long as it gets; plan from it."}), 409
+        arcs.claim_job(aid, "probe")
+        _arc_start(_arc_probe_worker if action == "reprobe" else _arc_deepen_worker, aid, tier, model)
+        return jsonify({"arc": arcs.load_view(aid)})
+    if action == "plan":
+        a = arcs.load_arc(aid)
+        if a.get("phase") == "probe" and not any(p.get("answered_at") for p in a.get("probe") or []):
+            return jsonify({"error": "Answer at least one probe question first."}), 409
+        section = str(data.get("section") or "")
+        if section and section not in {s["id"] for s in a.get("sections") or []}:
+            return jsonify({"error": "No such section."}), 404
+        arcs.claim_job(aid, "plan", section=section)
+        _arc_start(_arc_plan_worker, aid, tier, model, str(data.get("note") or "").strip()[:600], section)
+        return jsonify({"arc": arcs.load_view(aid)})
+    if action == "next":
+        a, picked = arcs.start_next(aid)
+        _arc_start(_arc_quest_worker, aid, a, picked, tier, model)
+        return jsonify({"arc": arcs.load_view(aid)})
+    if action == "practice":
+        _, picked = arcs.start_practice(aid, ahead=bool(data.get("ahead")))
+        _arc_start(_arc_practice_worker, aid, picked, tier, model)
+        return jsonify({"arc": arcs.load_view(aid)})
+    if action == "regrade":
+        x = arcs.practice_problem(arcs.load_arc(aid), data.get("run"), data.get("problem"))
+        if not x.get("attempted_at") or x.get("blank"):
+            return jsonify({"error": "Nothing to grade there."}), 409
+        arcs.claim_job(aid, "grade", run=data["run"], problem=data["problem"])
+        _arc_start(_arc_grade_worker, aid, data["run"], data["problem"], tier, model)
+        return jsonify({"arc": arcs.load_view(aid)})
+    if action == "project_regrade":
+        c = next((x for x in arcs.load_arc(aid).get("concepts") or [] if x["id"] == data.get("concept")), None)
+        if not c or not (c.get("project") or {}).get("submitted_at"):
+            return jsonify({"error": "Nothing to review there."}), 409
+        arcs.claim_job(aid, "review", concept=c["id"])
+        _arc_start(_arc_project_worker, aid, c["id"], tier, model)
+        return jsonify({"arc": arcs.load_view(aid)})
+    kw = {k: data[k] for k in ("probe", "choice", "text", "dont_know", "confidence", "thinking",
+                               "grade", "concept", "title", "claim", "known", "premises", "kind",
+                               "run", "problem", "blank", "rubric", "capstone", "minutes",
+                               "evidence", "marks", "reflection") if k in data}
+    if action == "project_submit":
+        # Claim the review job first so a double submit can't review twice.
+        arcs.claim_job(aid, "review", concept=data.get("concept"))
+        try:
+            out = arcs.act(aid, action, **kw)
+        except quests.QuestStoreError:
+            arcs.clear_job(aid)
+            raise
+        _arc_start(_arc_project_worker, aid, data["concept"], tier, model)
+        out["arc"]["job"] = arcs.load_arc(aid).get("job")
+        return jsonify(out)
+    if action == "practice_answer":
+        # Claim the grading job first so a double submit can't grade twice.
+        arcs.claim_job(aid, "grade", run=data.get("run"), problem=data.get("problem"))
+        try:
+            out = arcs.act(aid, action, **kw)
+        except quests.QuestStoreError:
+            arcs.clear_job(aid)
+            raise
+        if out.get("needs_grade"):
+            _arc_start(_arc_grade_worker, aid, data["run"], data["problem"], tier, model)
+        else:
+            arcs.clear_job(aid)
+            out["arc"] = arcs.load_view(aid)
+        out["arc"]["job"] = arcs.load_arc(aid).get("job")
+        return jsonify(out)
+    return jsonify(arcs.act(aid, action, **kw))
 
 if __name__ == "__main__":
     print(f"Dashboard running at http://localhost:5000  (vault: {VAULT_ROOT})")

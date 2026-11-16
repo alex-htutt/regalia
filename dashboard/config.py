@@ -48,6 +48,24 @@ DEFAULT_PERSONALIZATION: dict = {
     "show_news": True,     # render the "Tech news" briefing column
 }
 
+# ── Spoken replies (voice_style) ─────────────────────────────────────────────
+# How Regalia sounds when it reads a reply aloud — the header voice command and
+# Chat view voice turns share it. Shapes SPOKEN replies only; typed chat replies
+# are untouched. Like personalization, the UI always POSTs the whole object.
+VOICE_READ_ALOUD = ("off", "voice", "all")
+VOICE_LENGTHS = ("brief", "normal", "detailed")
+VOICE_PAUSES = ("short", "normal", "long")
+VOICE_RATE_RANGE = (0.8, 1.5)
+VOICE_INSTRUCTIONS_MAX = 500
+DEFAULT_VOICE_STYLE: dict = {
+    "voice": "",            # speechSynthesis voice name; "" = Auto (natural/neural pick)
+    "rate": 1.05,           # speech rate, within VOICE_RATE_RANGE
+    "read_aloud": "voice",  # "off" | "voice" (voice turns only) | "all" (typed chat replies too)
+    "length": "brief",      # spoken reply length → wording of the spoken-style hint
+    "instructions": "",     # free text appended to the hint (≤ VOICE_INSTRUCTIONS_MAX chars)
+    "pause": "normal",      # end-of-turn silence before a spoken turn is taken as finished
+}
+
 # Every key the store accepts, with its default. Unknown keys are rejected so a
 # typo'd POST can't silently plant garbage. For the backend/email knobs, "" means
 # "not set here — fall through to the env var, then the built-in default" (the
@@ -65,6 +83,7 @@ DEFAULTS: dict = {
     "anthropic_api_key": "",   # secret — masked by the API
     "openai_api_key": "",      # secret — masked by the API
     "gemini_api_key": "",      # secret — masked by the API
+    "typesafe_api_key": "",    # secret — Jev mail labeler (mail_jev.py)
     # ── backends (env var of the same upper-cased name wins; "" = unset) ──
     "ollama_host": "",         # e.g. http://localhost:11434
     "ollama_model": "",        # e.g. llama3.2
@@ -88,9 +107,12 @@ DEFAULTS: dict = {
     "news_ttl": "",            # briefing cache seconds ("" = default)
     # ── voice agent ──
     "voice_wake": False,       # hands-free: listen for "Regalia, …" while the window is open
-    "voice_speak": True,       # read replies aloud (browser speechSynthesis)
+    "voice_speak": True,       # legacy mirror of voice_style.read_aloud != "off"
     "voice_edit": False,       # let spoken requests change vault notes (chat Edit mode)
     "whisper_model": "",       # faster-whisper model ("" = base.en)
+    "voice_style": copy.deepcopy(DEFAULT_VOICE_STYLE),  # spoken-reply customization
+    "voice_tier": "",          # header voice command tier ("" = follow default_tier)
+    "voice_model": "",         # header voice command model ("" = that tier's default)
     "personalization": copy.deepcopy(DEFAULT_PERSONALIZATION),  # overview briefing profile
     # ── email OAuth client (app identity, not per-user tokens) ──
     "ms_oauth_client_id": "",     # Azure public-client app id (not a secret)
@@ -100,6 +122,7 @@ DEFAULTS: dict = {
 
 SECRET_KEYS = frozenset({
     "anthropic_api_key", "openai_api_key", "gemini_api_key", "gmail_oauth_client_json",
+    "typesafe_api_key",
 })
 
 _VALID_THEMES = ("dark", "light")
@@ -120,7 +143,7 @@ _INT_KEYS = ("codex_cli_timeout", "claude_cli_timeout", "gemini_cli_timeout", "n
 
 # Store keys whose value is a structured dict, not a string/bool. Validated by a
 # dedicated cleaner and skipped by the generic string-strip pass in update().
-_DICT_KEYS = ("personalization",)
+_DICT_KEYS = ("personalization", "voice_style")
 
 _lock = threading.Lock()
 
@@ -140,8 +163,24 @@ def load() -> dict:
                 if k in DEFAULTS:
                     cfg[k] = v
     except (OSError, ValueError):
-        pass
+        data = None
+    stored = data.get("voice_style") if isinstance(data, dict) else None
+    cfg["voice_style"] = _effective_voice_style(stored, cfg.get("voice_speak"))
     return cfg
+
+
+def _effective_voice_style(stored, voice_speak) -> dict:
+    """DEFAULT_VOICE_STYLE overlaid with the stored object. A store that has
+    never saved a voice_style predates it, so its read-aloud choice comes from
+    the old voice_speak switch instead of the default."""
+    style = copy.deepcopy(DEFAULT_VOICE_STYLE)
+    if isinstance(stored, dict):
+        for k, v in stored.items():
+            if k in style:
+                style[k] = v
+    else:
+        style["read_aloud"] = "off" if voice_speak is False else "voice"
+    return style
 
 
 def get(key: str, default=None):
@@ -171,6 +210,45 @@ def personalization() -> dict:
             if k in merged:
                 merged[k] = v
     return merged
+
+
+def voice_style() -> dict:
+    """The effective spoken-reply style — always a fresh, fully-populated dict."""
+    return copy.deepcopy(load()["voice_style"])
+
+
+def _clean_voice_style(raw) -> dict:
+    """Validate a voice_style payload and merge it over the defaults. Like
+    personalization this is a replace: missing sub-keys reset to default."""
+    if not isinstance(raw, dict):
+        raise ValueError("voice_style must be an object")
+    for k in raw:
+        if k not in DEFAULT_VOICE_STYLE:
+            raise ValueError(f"Unknown voice_style field: {k!r}")
+    out = copy.deepcopy(DEFAULT_VOICE_STYLE)
+    if "voice" in raw:
+        if not isinstance(raw["voice"], str) or len(raw["voice"]) > 200:
+            raise ValueError("voice must be a voice name (or empty for Auto)")
+        out["voice"] = raw["voice"].strip()
+    if "rate" in raw:
+        rate = raw["rate"]
+        lo, hi = VOICE_RATE_RANGE
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not lo <= rate <= hi:
+            raise ValueError(f"rate must be a number from {lo} to {hi}")
+        out["rate"] = round(float(rate), 2)
+    for key, valid in (("read_aloud", VOICE_READ_ALOUD), ("length", VOICE_LENGTHS),
+                       ("pause", VOICE_PAUSES)):
+        if key in raw:
+            if raw[key] not in valid:
+                raise ValueError(f"{key} must be one of {valid}")
+            out[key] = raw[key]
+    if "instructions" in raw:
+        text = raw["instructions"]
+        if not isinstance(text, str) or len(text.strip()) > VOICE_INSTRUCTIONS_MAX:
+            raise ValueError(
+                f"instructions must be text of at most {VOICE_INSTRUCTIONS_MAX} characters")
+        out["instructions"] = text.strip()
+    return out
 
 
 def _clean_str_list(value, field: str) -> list:
@@ -257,11 +335,15 @@ def update(changes: dict) -> dict:
         raise ValueError(f"motion must be one of {_VALID_MOTION}")
     if "default_tier" in changes and changes["default_tier"] not in _VALID_TIERS:
         raise ValueError(f"default_tier must be one of {_VALID_TIERS}")
+    if changes.get("voice_tier") and changes["voice_tier"] not in _VALID_TIERS:
+        raise ValueError(f"voice_tier must be one of {_VALID_TIERS} (or empty)")
     for bk in _BOOL_KEYS:
         if bk in changes:
             changes[bk] = bool(changes[bk])
     if "personalization" in changes:
         changes["personalization"] = _clean_personalization(changes["personalization"])
+    if "voice_style" in changes:
+        changes["voice_style"] = _clean_voice_style(changes["voice_style"])
     for k in changes:
         if k in _BOOL_KEYS or k in _DICT_KEYS:
             continue
@@ -296,6 +378,16 @@ def update(changes: dict) -> dict:
     with _lock:
         cfg = load()
         cfg.update(changes)
+        # read_aloud and the older voice_speak switch say the same thing; keep
+        # them agreeing whichever one a caller posted (the style wins a tie).
+        if "voice_style" in changes:
+            cfg["voice_speak"] = cfg["voice_style"]["read_aloud"] != "off"
+        elif "voice_speak" in changes:
+            style = cfg["voice_style"]
+            if not cfg["voice_speak"]:
+                style["read_aloud"] = "off"
+            elif style["read_aloud"] == "off":
+                style["read_aloud"] = "voice"
         payload = {k: v for k, v in cfg.items() if v != DEFAULTS[k]}
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(CONFIG_PATH.parent), prefix=".config-", suffix=".tmp")

@@ -114,6 +114,118 @@ class VoiceRouteTests(unittest.TestCase):
                        'id="stg-launch-login"', 'id="stg-launch-desktop"'):
             self.assertIn(marker, body)
 
+    def test_page_carries_the_chat_voice_ui(self):
+        body = self.client.get("/").get_data(as_text=True)
+        for marker in ('id="chat-mic"', 'id="chat-voice-mode"', "function chatMicClick",
+                       "function chatVoiceModeToggle", "const voiceCapture = {",
+                       "function voiceStyleHint"):
+            self.assertIn(marker, body)
+        # The mic sits in the composer, between the attach button and the box.
+        self.assertLess(body.index('id="chat-attach"'), body.index('id="chat-mic"'))
+        self.assertLess(body.index('id="chat-mic"'), body.index('id="chat-text"'))
+
+    def test_page_carries_the_voice_settings_controls(self):
+        body = self.client.get("/").get_data(as_text=True)
+        for marker in ('id="stg-voice-read"', 'id="stg-voice-length"', 'id="stg-voice-name"',
+                       'id="stg-voice-rate"', 'id="stg-voice-pause"', 'id="stg-voice-instr"',
+                       'id="stg-voice-tier"', 'id="stg-voice-model"', "function stgVoiceTest"):
+            self.assertIn(marker, body)
+
+    def test_chat_stream_accepts_the_spoken_style_hint(self):
+        # Voice mode sends its short-reply hint as `system`; the worker must get it.
+        with mock.patch.object(dashboard_app.threading, "Thread") as thread:
+            r = self.client.post("/api/chat/stream", json={
+                "messages": [{"role": "user", "content": "hi"}], "tier": "fast",
+                "system": "spoken aloud"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(thread.call_args.kwargs["args"][2], "spoken aloud")
+
+
+class VoiceTurnPersistenceTests(unittest.TestCase):
+    def test_a_spoken_turn_keeps_its_via_tag(self):
+        import chats
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(chats, "CHATS_DIR", Path(tmp)):
+            cid = chats.create_chat()["id"]
+            chats.save_chat({"id": cid, "messages": [
+                {"role": "user", "content": "what's due this week", "via": "voice"},
+                {"role": "assistant", "content": "Two things."},
+            ]})
+            saved = chats.load_chat(cid)["messages"]
+            raw = next(Path(tmp).glob("*.json")).read_text(encoding="utf-8")
+        self.assertEqual(saved[0]["via"], "voice")
+        self.assertNotIn("via", saved[1])
+        self.assertIn('"via": "voice"', raw)
+
+
+class VoiceStyleSettingsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.object(config, "CONFIG_PATH", Path(tmp.name) / "c.json")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_defaults_are_fully_populated(self):
+        self.assertEqual(config.voice_style(), config.DEFAULT_VOICE_STYLE)
+        self.assertEqual(config.load()["voice_tier"], "")
+
+    def test_a_saved_style_round_trips_and_resets_missing_keys(self):
+        config.update({"voice_style": {"voice": " Aria ", "rate": 1.3, "length": "detailed",
+                                       "instructions": " Be upbeat. ", "pause": "long"}})
+        config.update({"voice_style": {"rate": 0.9}})
+        style = config.voice_style()
+        self.assertEqual(style["rate"], 0.9)
+        self.assertEqual(style["voice"], "")          # whole-object replace
+        self.assertEqual(style["length"], "brief")
+
+    def test_bad_styles_are_rejected(self):
+        for bad in ("nope", {"surprise": 1}, {"rate": 3}, {"rate": 0.5}, {"rate": "fast"},
+                    {"rate": True}, {"read_aloud": "sometimes"}, {"length": "huge"},
+                    {"pause": "never"}, {"voice": 7},
+                    {"instructions": "x" * (config.VOICE_INSTRUCTIONS_MAX + 1)}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                config.update({"voice_style": bad})
+        self.assertEqual(config.voice_style(), config.DEFAULT_VOICE_STYLE)
+
+    def test_read_aloud_migrates_from_the_old_switch(self):
+        # A store written before voice_style existed: only voice_speak is there.
+        config.CONFIG_PATH.write_text('{"voice_speak": false}', encoding="utf-8")
+        self.assertEqual(config.voice_style()["read_aloud"], "off")
+        config.CONFIG_PATH.write_text('{}', encoding="utf-8")
+        self.assertEqual(config.voice_style()["read_aloud"], "voice")
+
+    def test_read_aloud_and_voice_speak_stay_in_step(self):
+        cfg = config.update({"voice_style": {"read_aloud": "off"}})
+        self.assertIs(cfg["voice_speak"], False)
+        cfg = config.update({"voice_style": {"read_aloud": "all"}})
+        self.assertIs(cfg["voice_speak"], True)
+        cfg = config.update({"voice_speak": False})
+        self.assertEqual(cfg["voice_style"]["read_aloud"], "off")
+        self.assertIs(config.load()["voice_speak"], False)
+        cfg = config.update({"voice_speak": True})
+        self.assertEqual(cfg["voice_style"]["read_aloud"], "voice")
+
+    def test_voice_tier_is_validated(self):
+        with self.assertRaises(ValueError):
+            config.update({"voice_tier": "bogus"})
+        for tier in ("",) + config._VALID_TIERS:
+            with self.subTest(tier=tier):
+                self.assertEqual(config.update({"voice_tier": tier})["voice_tier"], tier)
+        self.assertEqual(config.update({"voice_model": " llama3.2:1b "})["voice_model"],
+                         "llama3.2:1b")
+
+    def test_settings_route_returns_the_effective_style(self):
+        client = dashboard_app.app.test_client()
+        r = client.post("/api/settings", json={"voice_style": {"length": "normal"},
+                                               "voice_tier": "fast"})
+        self.assertEqual(r.status_code, 200)
+        s = r.get_json()["settings"]
+        self.assertEqual(s["voice_style"]["length"], "normal")
+        self.assertEqual(s["voice_tier"], "fast")
+        self.assertEqual(client.post("/api/settings",
+                                     json={"voice_style": {"rate": 9}}).status_code, 400)
+
 
 class BootSplashTests(unittest.TestCase):
     @classmethod
@@ -151,12 +263,54 @@ class BootSplashTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "launch shortcuts are Windows-only")
 class AutostartTests(unittest.TestCase):
-    def test_source_run_targets_the_windowless_desktop_shell(self):
+    def test_source_run_targets_the_rebuilding_launcher(self):
         with mock.patch.object(autostart.paths, "is_frozen", return_value=False), \
                 mock.patch.object(autostart, "_icon_path", return_value=""):
             t = autostart.launch_target()
-        self.assertIn("desktop.py", t["args"])
+        self.assertIn("launch.py", t["args"])
+        self.assertTrue(t["target"].lower().endswith(("pythonw.exe", "python.exe")))
         self.assertEqual(Path(t["workdir"]), DASHBOARD_DIR)
+
+    def test_frozen_build_in_checkout_dist_still_targets_the_launcher(self):
+        # Toggling Settings from dist/Regalia.exe must not pin the shortcut to
+        # that (soon stale) binary.
+        exe = DASHBOARD_DIR / "dist" / "Regalia.exe"
+        with mock.patch.object(autostart.paths, "is_frozen", return_value=True), \
+                mock.patch.object(autostart.sys, "executable", str(exe)), \
+                mock.patch.object(autostart.shutil, "which", return_value=r"C:\Py\pythonw.exe"), \
+                mock.patch.object(autostart, "_icon_path", return_value=""):
+            t = autostart.launch_target()
+        self.assertEqual(t["target"], r"C:\Py\pythonw.exe")
+        self.assertIn(str(DASHBOARD_DIR / "launch.py"), t["args"])
+
+    def test_checkout_build_shares_source_state_and_never_self_updates(self):
+        import paths
+        import updater
+        exe = DASHBOARD_DIR / "dist" / "Regalia.exe"
+        with mock.patch.object(paths, "is_frozen", return_value=True), \
+                mock.patch.object(paths.sys, "executable", str(exe)):
+            self.assertEqual(paths.data_dir(), DASHBOARD_DIR)
+            self.assertFalse(updater.can_self_update())
+            self.assertEqual(updater.apply()["reason"], "checkout")
+
+    def test_installed_build_keeps_user_data_dir_and_self_updates(self):
+        import paths
+        import updater
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "dist" / "Regalia.exe"
+            with mock.patch.object(paths, "is_frozen", return_value=True), \
+                    mock.patch.object(paths.sys, "executable", str(exe)):
+                self.assertNotEqual(paths.data_dir(), DASHBOARD_DIR)
+                self.assertNotEqual(paths.data_dir(), exe.parent.parent)
+                self.assertTrue(updater.can_self_update())
+
+    def test_installed_build_targets_its_own_exe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "Regalia" / "Regalia.exe"
+            with mock.patch.object(autostart.paths, "is_frozen", return_value=True), \
+                    mock.patch.object(autostart.sys, "executable", str(exe)):
+                t = autostart.launch_target()
+        self.assertEqual(t["target"], str(exe))
 
     def test_enable_writes_through_powershell_and_disable_deletes(self):
         with tempfile.TemporaryDirectory() as tmp:

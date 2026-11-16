@@ -271,6 +271,7 @@ def _planner_worker(dispatch_id: str) -> None:
         {"role": m.get("role"), "content": m.get("content", "")}
         for m in obj.get("messages") or [] if m.get("role") in ("user", "assistant")
     ]
+    fallback_note = ""
     try:
         attachment_note = ""
         if obj.get("attachments"):
@@ -295,6 +296,10 @@ def _planner_worker(dispatch_id: str) -> None:
             return
         plan = normalize_plan(obj, parsed)
     except Exception as e:  # noqa: BLE001 - fallback still gives the user an editable proposal
+        # Say why the generic plan replaced the planner's, or the user reviews
+        # a template that silently ignores their clarifying answers.
+        fallback_note = f"The planner failed ({str(e)[:300]}), so this is a generic plan. Edit the workers before launching."
+        dispatches.append_event(dispatch_id, {"type": "status", "text": fallback_note})
         try:
             plan = normalize_plan(obj, _fallback_plan(obj))
         except Exception:
@@ -311,7 +316,7 @@ def _planner_worker(dispatch_id: str) -> None:
         current["workers"] = plan["workers"]
         current["messages"].append({
             "role": "assistant",
-            "content": plan.get("summary") or "The dispatch plan is ready for review.",
+            "content": fallback_note or plan.get("summary") or "The dispatch plan is ready for review.",
         })
         return current
 

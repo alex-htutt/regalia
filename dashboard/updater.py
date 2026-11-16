@@ -72,6 +72,12 @@ def is_frozen() -> bool:
     return paths.is_frozen()
 
 
+def can_self_update() -> bool:
+    """Installed builds only. A release must never replace a checkout's own build,
+    which launch.py rebuilds from code that may be newer than any release."""
+    return is_frozen() and paths.checkout_root() is None
+
+
 def _asset_name() -> str:
     return _ASSET_FOR_PLATFORM.get(sys.platform, "")
 
@@ -105,14 +111,14 @@ def check_latest() -> dict:
                 checked=True,
                 latest=latest,
                 out_of_date=out_of_date,
-                can_self_update=is_frozen(),
+                can_self_update=can_self_update(),
                 releases_url=str(data.get("html_url") or _RELEASES_URL),
                 asset_url=asset_url,   # kept out of the public snapshot() shape
                 error="",
             )
     except Exception as e:  # noqa: BLE001 — offline / rate-limited / bad JSON
         with _LOCK:
-            _STATE.update(checked=True, can_self_update=is_frozen(),
+            _STATE.update(checked=True, can_self_update=can_self_update(),
                           error=f"{type(e).__name__}: {e}")
     return snapshot()
 
@@ -161,7 +167,7 @@ def startup(autoupdate: bool = False) -> None:
 
     def _work():
         check_latest()
-        if autoupdate and is_frozen():
+        if autoupdate and can_self_update():
             with _LOCK:
                 stale = _STATE["out_of_date"] and _STATE.get("asset_url")
             if stale:
@@ -282,6 +288,12 @@ def apply() -> dict:
                 state="error",
                 detail="Running from source — update with `git pull` in the repo.")
         return {"started": False, "reason": "source"}
+    if not can_self_update():
+        with _LOCK:
+            _STATE["apply"].update(
+                state="error",
+                detail="Built from this checkout — launch.py keeps it up to date.")
+        return {"started": False, "reason": "checkout"}
 
     with _LOCK:
         asset_url = _STATE.get("asset_url") or ""

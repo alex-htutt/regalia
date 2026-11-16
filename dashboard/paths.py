@@ -23,10 +23,27 @@ def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
+def checkout_root() -> Path | None:
+    """dashboard/ of the source checkout a packaged build was built in, if any.
+
+    launch.py rebuilds dist/Regalia.exe from that checkout, so such a build is the
+    same app as a source run and not a separate install."""
+    if not is_frozen():
+        return None
+    exe = Path(sys.executable).resolve()
+    root = exe.parent.parent
+    return root if exe.parent.name == "dist" and (root / "launch.py").is_file() else None
+
+
 def data_dir() -> Path:
     """The directory per-user state lives in. Created lazily by callers."""
     if not is_frozen():
         return Path(__file__).parent
+    # A checkout's own build shares the source run's state. Otherwise whichever
+    # launcher opened the app decided whether inboxes and to-dos appeared to exist.
+    root = checkout_root()
+    if root:
+        return root
     if sys.platform == "win32":
         base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
         return base / "Regalia"

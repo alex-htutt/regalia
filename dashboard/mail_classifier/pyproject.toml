@@ -1,0 +1,31 @@
+[project]
+name = "regalia-mail-classifier"
+version = "0.1.0"
+description = "Local GPU mail classifier for Regalia, trained on Jev labels from the mail dataset"
+readme = "README.md"
+authors = [
+    { name = "alex-htutt", email = "999alexh@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "numpy>=2.5.4",
+    "scikit-learn>=1.9.1",
+    "sentence-transformers>=6.2.0",
+    "torch>=2.14.1",
+]
+
+[project.scripts]
+mail-classifier = "regalia_mail_classifier.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.11,<0.13.0"]
+build-backend = "uv_build"
+
+# CUDA 13.0 wheels, same as research/ (RTX 5060 / Blackwell needs cu128+).
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130" }

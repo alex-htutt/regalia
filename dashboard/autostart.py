@@ -7,8 +7,11 @@ Explorer is reflected the next time Settings loads:
   login    %APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Regalia.lnk
   desktop  <the user's Desktop, OneDrive-redirected or not>\\Regalia.lnk
 
-Both point at the desktop window, never the browser server: the packaged
-Regalia.exe when frozen, otherwise `pythonw desktop.py` (no console window).
+Both point at the desktop window, never the browser server. In a source
+checkout that is `pythonw launch.py`, which rebuilds dist/Regalia.exe when the
+code is newer and then opens it, so a relaunch never opens an old build. That
+holds even when Settings is toggled from the packaged exe in dist/. An installed
+copy with no checkout beside it points at its own Regalia.exe.
 
 Shortcuts are written through PowerShell's WScript.Shell COM object, which
 ships with every Windows install — no pywin32 dependency. Paths are handed to
@@ -21,6 +24,7 @@ CLI:  python autostart.py [--login on|off] [--desktop on|off]   (no args = statu
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -75,11 +79,12 @@ def _link_path(kind: str) -> Path:
 def _icon_path() -> str:
     """An .ico for the source-run shortcut (a .lnk can't use the PNG directly)."""
     ico = paths.data_dir() / ".regalia.ico"
-    if ico.exists():
+    png = HERE / "Assets" / "Regalia_Icon.png"
+    if ico.exists() and (not png.exists() or ico.stat().st_mtime >= png.stat().st_mtime):
         return str(ico)
     try:
         from PIL import Image
-        Image.open(HERE / "Assets" / "Regalia_Icon.png").save(
+        Image.open(png).save(
             ico, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
         )
         return str(ico)
@@ -87,18 +92,35 @@ def _icon_path() -> str:
         return ""
 
 
+def _checkout_launcher() -> Path | None:
+    """launch.py of the source checkout this build came from, if there is one."""
+    base = Path(sys.executable).resolve().parent.parent if paths.is_frozen() else HERE
+    script = base / "launch.py"
+    return script if script.is_file() else None
+
+
+def _pythonw() -> str | None:
+    if not paths.is_frozen():
+        py = Path(sys.executable)
+        pythonw = py.with_name("pythonw.exe")
+        return str(pythonw if pythonw.exists() else py)
+    return shutil.which("pythonw")  # the exe can't name its own interpreter
+
+
 def launch_target() -> dict:
     """What a shortcut should run: {target, args, workdir, icon}."""
+    launcher, pythonw = _checkout_launcher(), _pythonw()
+    if launcher and pythonw:
+        return {
+            "target": pythonw, "args": f'"{launcher}"',
+            "workdir": str(launcher.parent), "icon": _icon_path(),
+        }
     if paths.is_frozen():
         exe = Path(sys.executable)
         return {"target": str(exe), "args": "", "workdir": str(exe.parent), "icon": str(exe)}
-    py = Path(sys.executable)
-    pythonw = py.with_name("pythonw.exe")
     return {
-        "target": str(pythonw if pythonw.exists() else py),
-        "args": f'"{HERE / "desktop.py"}"',
-        "workdir": str(HERE),
-        "icon": _icon_path(),
+        "target": pythonw, "args": f'"{HERE / "desktop.py"}"',
+        "workdir": str(HERE), "icon": _icon_path(),
     }
 
 

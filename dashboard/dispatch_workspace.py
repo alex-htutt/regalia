@@ -83,18 +83,41 @@ def _copy_untracked(git_root: Path, rel_scope: str, worktree: Path) -> None:
         shutil.copy2(source, target)
 
 
+def _sync_ancestor_ignores(git_root: Path, rel_scope: str, worktree: Path) -> None:
+    """Give the worktree the live .gitignore rules above the scope.
+
+    The worktree checks out HEAD, so an uncommitted .gitignore edit that
+    un-ignores the scope is missing there and `git add` refuses the scope.
+    """
+    parts = [] if rel_scope in ("", ".") else rel_scope.split("/")[:-1]
+    for depth in range(len(parts) + 1):
+        rel = "/".join(parts[:depth] + [".gitignore"])
+        source, target = git_root / rel, worktree / rel
+        if source.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        elif target.is_file():
+            target.unlink()
+
+
 def prepare_worker(dispatch_id: str, worker_id: str, source_scope: Path,
                    dependency_patches: list[str] | None = None) -> WorkerWorkspace:
     source_scope = source_scope.resolve()
     dispatch_root = _safe_child(WORK_ROOT, dispatch_id)
     dispatch_root.mkdir(parents=True, exist_ok=True)
     target = _safe_child(dispatch_root, worker_id)
+    git_root = _git_root(source_scope)
+    if git_root and target.exists():
+        _run(["git", "worktree", "remove", "--force", str(target)], git_root, check=False)
     if target.exists():
         shutil.rmtree(target)
-    git_root = _git_root(source_scope)
     if git_root:
+        # A failed earlier attempt can leave the worktree registered with its
+        # folder gone, which makes `worktree add` refuse the same path.
+        _run(["git", "worktree", "prune"], git_root, check=False)
         rel_scope = source_scope.relative_to(git_root).as_posix()
         _run(["git", "worktree", "add", "--detach", str(target), "HEAD"], git_root)
+        _sync_ancestor_ignores(git_root, rel_scope, target)
         dirty = _run(["git", "diff", "--binary", "HEAD", "--", rel_scope], git_root).stdout
         if dirty.strip():
             _run(["git", "apply", "--whitespace=nowarn", "-"], target, input_text=dirty)

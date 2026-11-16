@@ -2115,6 +2115,28 @@ def _claude_cli_path():
     return shutil.which(_claude_cli())
 
 
+def _claude_system_file(text: str) -> str:
+    """Write a system prompt to a temp file for `--*-system-prompt-file`.
+
+    On Windows `claude` resolves to an npm `claude.CMD` shim, and cmd.exe cuts
+    an argument at its first newline — a multi-line `--system-prompt` silently
+    arrived as its first line only (verified: a code word on line two came back
+    UNKNOWN as an argument, correct from a file). A file sidesteps argv
+    quoting on every platform. The caller deletes it when the CLI exits."""
+    fd, path = tempfile.mkstemp(prefix="regalia-sys-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
+
+
+def _unlink_quietly(path) -> None:
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _flatten_conversation(messages) -> str:
     """Collapse a string-content chat history into one prompt for `claude -p`.
 
@@ -2249,8 +2271,9 @@ def _claude_code_chat_inner(messages, system, max_tokens, model, attachments=Non
     if attachment_dir and allow_write:
         cmd += ["--add-dir", attachment_dir]
     sys_text = _flatten_system(system)
-    if sys_text:
-        cmd += ["--system-prompt", sys_text]
+    sys_file = _claude_system_file(sys_text) if sys_text else None
+    if sys_file:
+        cmd += ["--system-prompt-file", sys_file]
     mdl = model or _claude_cli_model()
     if mdl:
         cmd += ["--model", mdl]
@@ -2285,6 +2308,8 @@ def _claude_code_chat_inner(messages, system, max_tokens, model, attachments=Non
         raise RouterError(
             "The Claude CLI took too long to answer. Try again, or switch tiers.", 504
         )
+    finally:
+        _unlink_quietly(sys_file)
 
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
@@ -2309,7 +2334,7 @@ def _claude_code_chat_inner(messages, system, max_tokens, model, attachments=Non
 
 
 def claude_code_chat_stream(messages, system=None, model=None, attachments=None,
-                            allow_write=False):
+                            allow_write=False, research=False):
     """Streaming counterpart of _claude_code_chat for the Chat panel's claude tier.
 
     Builds the same prompt / tool grants / attachment staging as the blocking
@@ -2320,20 +2345,25 @@ def claude_code_chat_stream(messages, system=None, model=None, attachments=None,
     idle timeout). System is *appended* to the CLI's own prompt (vs replaced in
     the blocking path) — for a chat turn the caller's system is usually empty, so
     this only ever adds context, never drops the CLI defaults.
+
+    research=True (the Quests guide) grants read-only vault tools plus web
+    search/fetch so the model can open and cite real sources. It never adds a
+    write tool; allow_write still governs that.
     """
     atts = _norm_attachments(attachments)
     if not atts:
-        yield from _claude_code_chat_stream_inner(messages, system, model, [], allow_write, None)
+        yield from _claude_code_chat_stream_inner(
+            messages, system, model, [], allow_write, None, research)
         return
     # The temp dir must outlive the whole stream, so hold it open while yielding.
     with tempfile.TemporaryDirectory(prefix="regalia-claude-") as directory:
         staged = _stage_cli_attachments(atts, directory)
         yield from _claude_code_chat_stream_inner(
-            messages, system, model, staged, allow_write, directory)
+            messages, system, model, staged, allow_write, directory, research)
 
 
 def _claude_code_chat_stream_inner(messages, system, model, attachments,
-                                   allow_write, attachment_dir):
+                                   allow_write, attachment_dir, research=False):
     """Compute prompt + tool grants (mirrors _claude_code_chat_inner) and stream."""
     prompt = _flatten_conversation(messages)
     if attachments:
@@ -2351,6 +2381,13 @@ def _claude_code_chat_stream_inner(messages, system, model, attachments,
         allowed = ["Read(./**)", "Edit(./**)"]
         if attachment_dir:
             allowed.append(_claude_absolute_rule("Read", attachment_dir))
+    elif research:
+        # Read-only research: the vault stays the cwd (attachments ride along as
+        # an extra read-only dir) so the model can open notes *and* the files.
+        builtins = ["Read", "Glob", "Grep", "WebSearch", "WebFetch"]
+        allowed = ["Read(./**)", "Glob", "Grep", "WebSearch", "WebFetch"]
+        if attachment_dir:
+            allowed.append(_claude_absolute_rule("Read", attachment_dir))
     elif attachments:
         builtins = ["Read"]
         allowed = ["Read(./**)"]
@@ -2358,8 +2395,9 @@ def _claude_code_chat_stream_inner(messages, system, model, attachments,
         builtins = []
         allowed = []
 
-    cwd = attachment_dir if (attachment_dir and not allow_write) else CLAUDE_CLI_CWD
-    extra_dirs = [attachment_dir] if (attachment_dir and allow_write) else None
+    vault_cwd = allow_write or research
+    cwd = attachment_dir if (attachment_dir and not vault_cwd) else CLAUDE_CLI_CWD
+    extra_dirs = [attachment_dir] if (attachment_dir and vault_cwd) else None
 
     yield from claude_code_stream(
         prompt, system=system, builtin_tools=builtins, allowed_tools=allowed,
@@ -2414,8 +2452,9 @@ def claude_code_stream(prompt, system=None, builtin_tools=None, allowed_tools=No
     if mcp_config:
         cmd += ["--mcp-config", mcp_config]
     sys_text = _flatten_system(system)
-    if sys_text:
-        cmd += ["--append-system-prompt", sys_text]
+    sys_file = _claude_system_file(sys_text) if sys_text else None
+    if sys_file:
+        cmd += ["--append-system-prompt-file", sys_file]
     mdl = model or _claude_cli_model()
     if mdl:
         cmd += ["--model", mdl]
@@ -2440,6 +2479,7 @@ def claude_code_stream(prompt, system=None, builtin_tools=None, allowed_tools=No
             creationflags=creationflags,
         )
     except FileNotFoundError:
+        _unlink_quietly(sys_file)
         raise RouterError("The Claude CLI vanished mid-call — is it still installed?", 503)
 
     # Send the prompt on stdin and close it so the CLI starts working.
@@ -2508,6 +2548,7 @@ def claude_code_stream(prompt, system=None, builtin_tools=None, allowed_tools=No
         proc.wait()
         err_thread.join(timeout=1)
         watch_thread.join(timeout=1)
+        _unlink_quietly(sys_file)
 
     if cancelled["v"]:
         raise RouterError("The Claude agent was cancelled.", 409)

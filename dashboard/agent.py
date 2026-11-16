@@ -681,6 +681,26 @@ def _tool_complete_todo(id: str = "", **_) -> str:
     return f"Marked done: {t['title']}"
 
 
+# Quests (the Quests view): "here's my assignment" from chat or voice lands on
+# the quest board. Same exception as the to-do pair — an app-owned store, not the
+# vault — and the plan itself is forged in the background by app.py.
+
+
+def _tool_add_quest(assignment: str = "", title: str = "", due: str = "",
+                    course: str = "", **_) -> str:
+    """Turn an assignment into a quest on the Quests board."""
+    import app
+    import quests
+    try:
+        q = quests.create_quest(assignment, title=title, course=course, due=due,
+                                source="chat")
+    except quests.QuestStoreError as e:
+        return f"Error: {e.message}"
+    app.quest_forge_start(q["id"])
+    return (f"Added quest '{q['title']}' to the Quests tab — its checkpoints are being "
+            "planned now and will appear there in a moment.")
+
+
 TOOL_FNS = {
     "search_vault": _tool_search_vault,
     "read_note": _tool_read_note,
@@ -704,6 +724,7 @@ TOOL_FNS = {
     "list_todos": _tool_list_todos,
     "add_todo": _tool_add_todo,
     "complete_todo": _tool_complete_todo,
+    "add_quest": _tool_add_quest,
 }
 
 # Anthropic-style tool schemas. router.chat_tools translates these for Ollama.
@@ -920,6 +941,20 @@ TOOL_SCHEMAS = {
                 "note": {"type": "string", "description": "Optional one-line detail or context."},
             },
             "required": ["title"],
+        },
+    },
+    "add_quest": {
+        "name": "add_quest",
+        "description": "Add an assignment to the user's Quests tab, where it is broken into small gamified quests with checkpoints and XP. Use when they hand you an assignment or ask to turn work into a quest. Pass the assignment text as given; never invent a due date.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "assignment": {"type": "string", "description": "The assignment as the user described or pasted it."},
+                "title": {"type": "string", "description": "Short name, e.g. 'CS101 Lab 4'."},
+                "due": {"type": "string", "description": "Due date as YYYY-MM-DD, only if the user gave one."},
+                "course": {"type": "string", "description": "Course slug if known, e.g. 'cs101'."},
+            },
+            "required": ["assignment"],
         },
     },
     "complete_todo": {
@@ -1210,7 +1245,7 @@ def list_agents() -> list:
 # without the user first finding and toggling Edit mode.
 
 CHAT_TOOLS = ["search_vault", "read_note", "list_notes", "list_folder",
-              "list_todos", "add_todo", "complete_todo"]
+              "list_todos", "add_todo", "complete_todo", "add_quest"]
 
 # Extra tools unlocked only when the caller passes allow_write=True (the chat
 # panel's "Edit mode" toggle). These mutate the vault, so they're never exposed
@@ -1250,7 +1285,7 @@ CHAT_WRITE_RULES = (
 
 
 def chat_vault(messages, tier="fast", system=None, max_tokens=2048, model=None,
-               max_steps=6, allow_write=False, emit=None) -> dict:
+               max_steps=6, allow_write=False, emit=None, extra_tools=()) -> dict:
     """Free-form chat that can read (and, with allow_write, change) the vault.
 
     Drop-in for router.chat() on the fast tier — same return shape
@@ -1262,6 +1297,8 @@ def chat_vault(messages, tier="fast", system=None, max_tokens=2048, model=None,
 
     allow_write unlocks the write/scaffold tools (CHAT_WRITE_TOOLS) and the
     edit-mode guidance — the chat panel passes it only when "Edit mode" is on.
+    extra_tools adds read-only tools by name (the Quests guide passes the web
+    pair so it can cite outside sources); write tools still need allow_write.
     """
     import app
 
@@ -1272,7 +1309,8 @@ def chat_vault(messages, tier="fast", system=None, max_tokens=2048, model=None,
                 emit(event)
             except Exception:  # noqa: BLE001
                 pass
-    tool_names = CHAT_TOOLS + (CHAT_WRITE_TOOLS if allow_write else [])
+    tool_names = CHAT_TOOLS + (CHAT_WRITE_TOOLS if allow_write else []) + [
+        t for t in extra_tools if t not in CHAT_WRITE_TOOLS]
     tools = [TOOL_SCHEMAS[n] for n in tool_names if n in TOOL_SCHEMAS]
     sys_text = CHAT_SYSTEM.format(outline=app._vault_outline())
     if allow_write:

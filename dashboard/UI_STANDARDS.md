@@ -2,11 +2,14 @@
 
 **For:** any agent adding or changing UI in `dashboard/templates/index.html`.
 
-**Where it sits:** `CLAUDE.md` = architecture. `Assets/DESIGN.md` = the Hyperstudio
-visual language (palette and accent economy; this file's §5/§5.1 override its radii,
-type roles and components). **This file = the micro layer** — what to reuse instead of rolling
-your own. Before writing a component, search here, then search `index.html` for
-something that already does it.
+**Where it sits:** `CLAUDE.md` = architecture. This file = the implementation
+contract for the Geist design system in Regalia. `Assets/DESIGN.md` is the
+original Hyperstudio reference, retained for history. Before writing a component,
+search here, then search `index.html` for something that already does it.
+
+Regalia follows Vercel's Geist system: https://vercel.com/geist/introduction.
+Regalia implements its foundations and component styling in vanilla CSS, retaining
+its pure-black dark canvas, white light canvas, and configurable gold accent.
 
 Regalia is *one* ~7,000-line template with a hand-written stylesheet and no
 component framework. Nothing structurally stops new markup from inventing a second
@@ -52,8 +55,10 @@ free. A raw hex doesn't — and the light theme is where it surfaces as black-on
 
 - **Accent economy is a constraint, not a preference.** A component that "needs" a
   second chromatic color usually needs hierarchy (weight, size, `--muted`) instead.
-- **`--amber` vs `--amber-fg`:** identical values today, different jobs — use `-fg`
-  where the amber is *text*, so call sites are already correct if the pair diverges.
+- **`--amber` vs `--amber-fg`:** different values, different jobs — use `-fg`
+  where the accent is *text*. Boot and live theme application derive a foreground
+  with at least 4.8:1 contrast against the canvas, tint, and hover surface; the
+  chosen swatch stays intact in `--amber`. Use `--amber-ink` for text on an accent fill.
 - **Accent is user-configurable.** The boot script repoints `--amber*` at the user's
   Settings → Appearance choice. Hard-coding `#e7c59a` pins one user's pick.
 
@@ -64,7 +69,7 @@ A base rule already exists — **just write `<a href="…">`**, no per-component
 ```css
 a { color: var(--amber-fg); text-decoration: none; }
 a:hover { text-decoration: underline; }
-a:focus-visible { outline: 2px solid var(--amber-fg); outline-offset: 2px; border-radius: 3px; }
+a:focus-visible { outline: 2px solid var(--amber-fg); outline-offset: 2px; border-radius: var(--r); }
 ```
 
 *Why:* there was no base `a` rule for a long time, so anchors across the briefing
@@ -111,11 +116,11 @@ already does), and use `:focus-visible` on it since it's a button.
 |---|---|---|
 | Secondary / toggle button | `.pill` | `.pill.on` active, `.pill.compact` dense |
 | Primary submit | `.np-submit` | fills with `--accent` |
-| Form panel | `.np-form` + `.np-row` + `<label>` | uppercase micro-label; control goes inside the label |
+| Form panel | `.np-form` + `.np-row` + `<label>` | sentence-case label; control goes inside the label |
 | Settings card | `.bento-card` (+ `.bento-head`/`-title`/`-sub`/`-body`) | |
 | Inline status | `.np-msg` + `.ok`/`.err` | already `--green-fg`/`--red`; give it an id, set `textContent` |
 | Empty state | `.empty-sm` | `--faint`, 12.5px — every list has one |
-| Section label | `.activity-head` / `.proj-list-head` | uppercase, `--muted`, 11px |
+| Section label | `.activity-head` / `.proj-list-head` | sentence case, `--muted`, 14px semibold |
 | Tag | `.tag` | plain mono text, `·`-separated; the `.a0`/`.a1`/`.a2`/`.course` classes carry no color |
 | Panel surface | `.glass` (flat alias) | see §5 |
 
@@ -225,39 +230,53 @@ enter/exit. Match them.
 
 ## 5. Surfaces and the background
 
-**Flat, square, hairline.** No translucency, no drop shadows, no hover lift. Boxes
-are separated by 1px `--border` lines; hover changes a border or a background, never
-the position or a shadow. The `.beams` layer is hidden (`display: none`, kept so it can
-return as an Appearance option).
+**Geist materials: neutral fills, hairline borders, restrained elevation.** The
+page canvas is pure black in dark mode and white in light mode. `--surface` is
+secondary background; `--elevated` is the hover/selected fill. `--ds-gray-100` through
+`--ds-gray-1000` provide the fill/border/text scale; components use semantic aliases.
 
-- **Corners:** every `border-radius` is `var(--r)` (currently `0px`). Never a px
-  literal: 22 hand-picked radii had drifted in before the token existed. Circles
-  (status dots) stay `50%`.
-- **The `--glass*` tokens are flat aliases now** (`--glass` = `--bg`, `--glass-inset`
-  = `--surface`, `--glass-elev` = `--elevated`, `--glass-blur` = `none`). Existing
-  `.glass` / `var(--glass)` rules keep working; new UI should use the plain
-  surface tokens instead.
-- **Lists are rows on a rule, not stacked cards** (`.task-list`): one top border on
-  the list, a bottom border per row. Stat-style grids share edges (`#stats`: `gap: 0`
-  plus a `-1px` margin fold) rather than floating separate cards.
-- **Floating panels** (dropdown menus, the voice panel) are opaque and separated by
-  a `--border-hover` hairline, not a shadow.
+- **Corners:** `--r` (6px) for controls and small surfaces, `--r-card` (12px)
+  for panels/dialogs/menus, `--r-pill` for pill shapes. Never scatter px literals.
+  Status dots and circles stay `50%`.
+- **The `--glass*` compatibility tokens are opaque aliases:** `--glass` = `--bg`,
+  `--glass-inset` = `--surface`, `--glass-elev` = `--elevated`, `--glass-blur` = `none`.
+  New UI uses the plain surface tokens.
+- **Lists are rows on a rule**, with a single border per shared edge. The Overview
+  stats keep a shared-edge grid and square interior cells; do not round each cell.
+- **Floating panels** use the opaque page fill, `--border`, and `--shadow-menu`.
+  Dialogs use `--shadow-modal`. Resting cards have no shadow; no hover lift.
+- **Controls:** use `--control-height` (36px), `--control-small` (32px), and the
+  shared `.pill` / `.np-submit` / `.acx-trigger` styles. Compact controls can be 28px.
+  Filters use neutral selected fills; filled primary actions use `--accent`.
+- **Focus:** retain the global `:focus-visible` ring. Form fields use
+  `--focus-ring` and an accent border; invalid fields use `--red`.
+- **Spacing:** shared component spacing uses `--space-1/2/3/4/6/8` (4-32px) and
+  fluid `--page-pad` / `--panel-pad`. `--header-height` is 64px; sticky sidebars
+  and the voice panel must derive their offsets from it.
 
 ## 5.1 Type and labels
 
-- `--font-sans` (Inter) for reading text: titles, bodies, chat replies.
-- `--font-mono` for chrome: nav, pills, section labels, tags, deadlines, role labels.
-  Uppercase chrome uses `letter-spacing: var(--label-track)` (0.1em).
-- `--font-display` (Barlow Condensed, weight 200–300) **only** for view `<h2>`s and
-  stat numerals. Never body text.
-- The view-header `<p>` renders as a `// ` mono meta line, so keep it to a fragment
-  (§7.1).
+- `--font-sans` (Geist) for headings, reading text, navigation, buttons, and labels.
+- `--font-mono` (Geist Mono) for paths, code, timestamps, tags, and numerical indexes.
+- Both variable fonts are local `/static/geist-*.woff2` assets, licensed under the
+  bundled `geist.LICENSE`; do not reintroduce Google Fonts requests. Font source:
+  `vercel/geist-font` commit `b5d164a0c066c2c9bfcd5ab65dd8244551f0ac06`.
+- `--font-display` aliases Sans for older components. View headings use
+  `--text-heading` (28-32px), weight 600, line-height 1.25, tracking -0.035em.
+  Stats use 32px semibold tabular numerals. No condensed display type.
+- `--text-body` (14px), `--text-label` (13px), and `--text-small` (12px) cover
+  reading text, controls, and metadata. Chrome uses sentence case and normal
+  tracking. Uppercase is reserved for short technical identifiers and eyebrows.
+- Hero, tab headers, and settings-card headers are title-only. Do not add
+  taglines, eyebrows, or descriptive subtitles; functional labels and hints stay
+  next to the controls they explain.
+
 - **No colour emoji anywhere in the UI** — markup, JS strings, `<option>` text. Use a
   monochrome text glyph that takes `currentColor`, an inline stroke SVG
   (the attach paperclip), or plain words. The nav uses a numbered `.nav-idx`
   (`01`–`09`); folders read as `DIR` (tree), `▸`/`▾` (graph), or `name/` (scope
   pickers); external roots as `↗ name`.
-- **Pick glyphs the fonts actually have.** A glyph missing from JetBrains Mono/Inter
+- **Pick glyphs the fonts actually have.** A glyph missing from Geist/Geist Mono
   falls back to Segoe UI Emoji on Windows and paints in colour even without an
   emoji selector (`◈` did). `body { font-variant-emoji: text }` covers glyphs that
   have both forms (`↗ ☰ ✓`), not ones the font lacks. The tier set is
@@ -314,8 +333,8 @@ design failure being patched with prose.
 
 | Slot | Budget | Job |
 |---|---|---|
-| View header `<p>` (under the `<h2>`) | **≤ 8 words**, one clause | Orient, don't explain. "Appearance, backends, and connections." |
-| `.bento-sub` | one short sentence | What this card configures |
+| View header subtitle | Omitted | Title only |
+| Settings-card subtitle | Omitted | Title only |
 | `.stg-p-hint` | one clause | The non-obvious format or empty-value default |
 | Static `.np-msg` help | one clause + a link | Only where a setup step can't be inferred |
 | `.empty-sm` / `.chat-empty` | one sentence | What to do next, not why the feature exists |

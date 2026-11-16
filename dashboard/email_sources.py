@@ -39,6 +39,8 @@ GRAPH_API_BASE = "https://graph.microsoft.com/v1.0"
 GMAIL_SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.compose",
+    # Read-only events for the Calendar view's daily schedule (schedule.py).
+    "https://www.googleapis.com/auth/calendar.readonly",
     # userinfo.email lets us label the connected account by address.
     "https://www.googleapis.com/auth/userinfo.email",
     "openid",

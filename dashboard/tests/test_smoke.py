@@ -20,6 +20,7 @@ import io
 import json
 import os
 import sys
+import time
 import unittest
 import urllib.error
 from unittest import mock
@@ -1755,6 +1756,247 @@ class ImportantMailTests(unittest.TestCase):
         body = r.get_json()
         self.assertFalse(body["available"])
         self.assertEqual(body["messages"], [])
+
+
+class MailJevTests(unittest.TestCase):
+    """Jev mail labeler + dataset: truth table, response parsing, idempotent
+    collection, and the Important-mail panel ranking by stored Jev labels.
+
+    Offline: the dataset points at a temp SQLite file, the mail provider and the
+    TypeSafe HTTP call are mocked.
+    """
+
+    def setUp(self):
+        import tempfile
+        import mail_dataset
+        import mail_jev
+        self.ds, self.jev = mail_dataset, mail_jev
+        self.tmp = tempfile.TemporaryDirectory()
+        self.orig_db = mail_dataset.DB_PATH
+        mail_dataset.DB_PATH = Path(self.tmp.name) / "mail.sqlite3"
+
+    def tearDown(self):
+        self.ds.DB_PATH = self.orig_db
+        self.tmp.cleanup()
+
+    def _p(self, life=0.0, career=0.0, ship=0.0, timed=0.0, bill=0.0, net=0.0, alert=0.0):
+        return {"life_altering": life, "career": career, "package_shipping": ship,
+                "time_sensitive": timed, "billing": bill, "linkedin_network": net,
+                "job_alert": alert}
+
+    def test_importance_truth_table(self):
+        imp = self.jev.importance
+        self.assertEqual(imp(self._p(life=0.9, career=0.9))[0], 3)
+        self.assertEqual(imp(self._p(bill=0.9, timed=0.95)), (0, "billing"))
+        self.assertEqual(imp(self._p(net=0.8, career=0.9)), (0, "linkedin network"))
+        self.assertEqual(imp(self._p(alert=0.9, career=0.9)), (1, "job alert"))
+        self.assertEqual(imp(self._p(career=0.8, ship=0.9)), (2, "career"))
+        self.assertEqual(imp(self._p(timed=0.85, ship=0.9)), (2, "time-sensitive"))
+        self.assertEqual(imp(self._p(timed=0.5, ship=0.9)), (1, "review: time-sensitive?"))
+        self.assertEqual(imp(self._p(life=0.5)), (1, "review: life-altering?"))
+        self.assertEqual(imp(self._p(career=0.5, ship=0.9)), (1, "review: career?"))
+        self.assertEqual(imp(self._p(ship=0.95)), (1, "shipping"))
+        self.assertEqual(imp(self._p(ship=0.5)), (0, "routine"))
+        self.assertEqual(imp(self._p()), (0, "routine"))
+
+    def _fake_response(self, body: dict):
+        resp = mock.MagicMock()
+        resp.read.return_value = json.dumps(body).encode("utf-8")
+        resp.__enter__.return_value = resp
+        return resp
+
+    def test_ask_parses_answers_and_rejects_malformed(self):
+        good = {"model": "jev-1.14.0", "usage": {"input_tokens": 321},
+                "answers": {k: {"type": "noul", "noul": 0.25} for k in self.jev.QUESTIONS}}
+        with mock.patch("urllib.request.urlopen", return_value=self._fake_response(good)) as u:
+            out = self.jev.ask(self.jev.build_request({"subject": "hi"}), "k")
+        sent = json.loads(u.call_args[0][0].data)
+        self.assertEqual(set(sent["questions"]), set(self.jev.QUESTIONS))
+        self.assertEqual(sent["state"]["email"]["subject"], "hi")
+        self.assertEqual(out["input_tokens"], 321)
+        self.assertEqual(out["answers"]["career"], 0.25)
+        bad = {"answers": {"career": {"type": "noul", "noul": 0.9}}}  # others missing
+        with mock.patch("urllib.request.urlopen", return_value=self._fake_response(bad)):
+            with self.assertRaises(self.jev.JevError):
+                self.jev.ask(self.jev.build_request({}), "k")
+
+    def test_budget_is_a_lifetime_cap(self):
+        accounts = [{"id": "gmail-x", "provider": "gmail", "address": "x@gmail.com"}]
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(mailbox, "list_message_ids", return_value=["b1", "b2"]), \
+             mock.patch.object(mailbox, "read_messages",
+                               side_effect=lambda aid, ids: [self._gmail_msg(i) for i in ids]):
+            self.ds.collect("gmail-x", progress=lambda s: None)
+        first = self.ds.unlabeled("jev", self.jev.RUBRIC_VERSION, None)[0]
+        # A prior run already spent 30M tokens (~$1.26) of a $1 cap.
+        self.ds.save_label(first["training_id"], "jev", self.jev.RUBRIC_VERSION,
+                           "jev-1.14.0", self._p(), 30_000_000, "fp")
+        with mock.patch.object(self.jev, "api_key", return_value="k"), \
+             mock.patch.object(self.jev, "ask") as ask:
+            out = self.jev.label(1.0, progress=lambda s: None)
+        ask.assert_not_called()
+        self.assertEqual(out["labeled"], 0)
+
+    def test_clean_body_reduces_urls_and_whitespace(self):
+        out = self.ds.clean_body("Track &amp; go:  https://t.ups.com/x?id=1\n\n\n​Done")
+        self.assertEqual(out, "Track & go: [link: t.ups.com]\nDone")
+
+    def _gmail_msg(self, mid, subject="Hello", body="body text"):
+        return {"id": mid, "thread_id": "t" + mid, "from": "A <a@x.com>", "to": "me@x.com",
+                "subject": subject, "date": "Fri, 10 Jul 2026 09:30:00 -0400",
+                "message_id": f"<{mid}@x>", "snippet": "snip", "body": body}
+
+    def test_collect_is_idempotent_and_skips_failures(self):
+        accounts = [{"id": "gmail-x", "provider": "gmail", "address": "x@gmail.com"}]
+        reads = []
+
+        def read(aid, ids):
+            reads.append(list(ids))
+            return [mailbox.MailboxError("429") if i == "m3" else self._gmail_msg(i)
+                    for i in ids]
+
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(mailbox, "list_message_ids", return_value=["m1", "m2", "m3"]), \
+             mock.patch.object(mailbox, "read_messages", side_effect=read):
+            first = self.ds.collect("gmail-x", progress=lambda s: None)
+            second = self.ds.collect("gmail-x", progress=lambda s: None)
+        self.assertEqual(first, {"listed": 3, "added": 2, "failed": 1})
+        self.assertEqual(reads[1], ["m3"])  # only the failed read is retried
+        self.assertEqual(second["added"], 0)
+        rows = self.ds.unlabeled("jev", "v", None)
+        self.assertEqual([r["review_number"] for r in rows], ["M00001", "M00002"])
+
+    def test_panel_ranks_by_jev_labels(self):
+        from datetime import datetime, timedelta, timezone
+        fresh = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime(
+            "%a, %d %b %Y %H:%M:%S +0000")
+        msgs = [
+            {"id": "j1", "subject": "Quick question", "snippet": "", "from": "Rec <r@co.com>"},
+            {"id": "j2", "subject": "Exam deadline", "snippet": "", "from": "p@example.edu"},
+            {"id": "j3", "subject": "Interview offer project", "snippet": "",
+             "from": "news@digest.com"},
+            {"id": "j4", "subject": "Exam schedule posted", "snippet": "", "from": "p@example.edu"},
+        ]
+        for m in msgs:
+            m.update(date=fresh, unread=False)
+        accounts = [{"id": "gmail-x", "provider": "gmail", "address": "x@gmail.com"}]
+        msgs.append({"id": "j5", "subject": "Invoice due: action required", "snippet": "",
+                     "from": "billing@saas.com", "date": fresh, "unread": True})
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(mailbox, "list_message_ids",
+                               return_value=["j1", "j2", "j3", "j5"]), \
+             mock.patch.object(mailbox, "read_messages",
+                               side_effect=lambda aid, ids: [self._gmail_msg(i) for i in ids]):
+            self.ds.collect("gmail-x", progress=lambda s: None)
+        answers = {"j1": self._p(career=0.95),            # no keywords, Jev says career
+                   "j2": self._p(),                       # Jev routine, heuristic school
+                   "j3": self._p(career=0.1),             # keyword bait, Jev routine
+                   "j5": self._p(bill=0.97, timed=0.9)}   # billing: hidden despite keywords
+        for row in self.ds.unlabeled("jev", self.jev.RUBRIC_VERSION, None):
+            self.ds.save_label(row["training_id"], "jev", self.jev.RUBRIC_VERSION,
+                               "jev-1.14.0", answers[row["provider_message_id"]], 10, "fp")
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(mailbox, "fetch_inbox", return_value={"messages": msgs}):
+            out = mailbox.important_messages()
+        got = [(m["subject"], m["importance"]) for m in out["messages"]]
+        # Jev-confirmed career (no keywords) leads; unlabeled j4 keeps the old
+        # heuristic rank; Jev-routine j2/j3 drop to the heuristic floor (tier 1);
+        # billing j5 is hidden outright.
+        self.assertEqual(got, [("Quick question", "high"), ("Exam schedule posted", "high"),
+                               ("Exam deadline", "low"),             # score 9
+                               ("Interview offer project", "low")])  # score 8
+        self.assertEqual(out["messages"][0]["why"], ["jev: career"])
+
+    def _store(self, ids):
+        accounts = [{"id": "gmail-x", "provider": "gmail", "address": "x@gmail.com"}]
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(mailbox, "list_message_ids", return_value=list(ids)), \
+             mock.patch.object(mailbox, "read_messages",
+                               side_effect=lambda aid, got: [self._gmail_msg(i) for i in got]):
+            self.ds.collect("gmail-x", progress=lambda s: None)
+        return {r["provider_message_id"]: r["training_id"]
+                for r in self.ds.unlabeled("nobody", "v", None)}
+
+    def test_panel_uses_local_labels_where_jev_has_none(self):
+        from datetime import datetime, timedelta, timezone
+        fresh = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime(
+            "%a, %d %b %Y %H:%M:%S +0000")
+        rubric = self.jev.RUBRIC_VERSION
+        tag = f"local:enc:{rubric}"
+        tid = self._store(["n1", "n2", "n3", "n4"])
+        local = {"n1": self._p(career=0.9),            # no Jev label: local decides
+                 "n2": self._p(bill=0.9, career=0.9),  # local billing is hidden too
+                 "n3": self._p(career=0.9)}            # Jev disagrees and wins
+        self.ds.save_labels([(tid[k], v, "fp") for k, v in local.items()],
+                            "local", tag, "enc")
+        self.ds.save_label(tid["n3"], "jev", rubric, "jev-1.14.0", self._p(ship=0.9), 1, "fp")
+        # A model trained on another rubric doesn't count.
+        self.ds.save_labels([(tid["n4"], self._p(career=0.9), "fp")],
+                            "local", "local:enc:old-rubric", "enc")
+        msgs = [{"id": i, "subject": s, "snippet": "", "from": "A <a@co.com>",
+                 "date": fresh, "unread": False}
+                for i, s in [("n1", "One"), ("n2", "Two"), ("n3", "Three"), ("n4", "Four")]]
+        accounts = [{"id": "gmail-x", "provider": "gmail", "address": "x@gmail.com"}]
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(mailbox, "fetch_inbox", return_value={"messages": msgs}):
+            out = mailbox.important_messages()
+        got = {m["subject"]: (m["importance"], m["why"]) for m in out["messages"]}
+        self.assertEqual(got, {"One": ("high", ["local: career"]),
+                               "Three": ("low", ["jev: shipping"])})
+
+    def test_count_unscored_and_collect_query(self):
+        accounts = [{"id": "gmail-x", "provider": "gmail", "address": "x@gmail.com"}]
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(mailbox, "list_message_ids", return_value=[]) as listed, \
+             mock.patch.object(mailbox, "read_messages", return_value=[]):
+            self.ds.collect("gmail-x", progress=lambda s: None, query="newer_than:3d")
+        listed.assert_called_once_with("gmail-x", "newer_than:3d")
+        tid = self._store(["u1", "u2"])
+        self.assertEqual(self.ds.count_unscored(), 2)
+        self.ds.save_labels([(tid["u1"], self._p(), "fp")], "local", "local:enc:r", "enc")
+        self.assertEqual(self.ds.count_unscored(), 1)
+
+    def test_refresh_predicts_only_when_something_is_unscored(self):
+        import mail_refresh
+        accounts = [{"id": "gmail-x", "provider": "gmail", "address": "x@gmail.com"},
+                    {"id": "outlook-y", "provider": "outlook", "address": "y@x.com"}]
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(self.ds, "collect") as collect, \
+             mock.patch.object(mail_refresh, "available", return_value=True), \
+             mock.patch.object(mail_refresh, "_predict_missing") as predict, \
+             mock.patch.object(self.ds, "count_unscored", side_effect=[0, 3]):
+            mail_refresh.run_once()
+            predict.assert_not_called()
+            mail_refresh.run_once()
+            predict.assert_called_once()
+        self.assertEqual({c.args[0] for c in collect.call_args_list}, {"gmail-x"})
+        self.assertIn("newer_than:3d", collect.call_args.kwargs["query"])
+
+    def test_refresh_is_throttled_and_off_without_a_model(self):
+        import mail_refresh
+        with mock.patch.object(mail_refresh, "_last_started", 0.0), \
+             mock.patch.object(mail_refresh, "_running", False), \
+             mock.patch.object(mail_refresh, "run_once") as run:
+            with mock.patch.object(mail_refresh, "available", return_value=False):
+                self.assertFalse(mail_refresh.start())
+            run.assert_not_called()
+            with mock.patch.object(mail_refresh, "available", return_value=True):
+                self.assertTrue(mail_refresh.start())
+                deadline = time.monotonic() + 5
+                while mail_refresh._running and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(mail_refresh.start())  # finished, not due again yet
+            run.assert_called_once()
+
+    def test_route_does_not_refresh_in_tests(self):
+        import mail_refresh
+        dashboard_app.app.config["TESTING"] = True
+        out = {"available": True, "messages": [], "errors": []}
+        with mock.patch.object(mailbox, "important_messages", return_value=out), \
+             mock.patch.object(mail_refresh, "start") as start:
+            body = dashboard_app.app.test_client().get("/api/mail/important").get_json()
+        start.assert_not_called()
+        self.assertFalse(body["refreshing"])
 
 
 class ChatStoreTests(unittest.TestCase):
@@ -4026,6 +4268,1290 @@ class TodoUiTests(unittest.TestCase):
         # the filter actually in force.
         body = self.client.get("/").get_data(as_text=True)
         self.assertIn("b.classList.toggle('on', b.dataset.v === todoState.filter)", body)
+
+
+class QuestStoreTests(unittest.TestCase):
+    """Quests — assignments as small quests with XP (quests.py + /api/quests).
+
+    The XP rules come from the task-gamification protocol and are enforced in the
+    store, not the page: bonuses are once-only, nothing ever subtracts XP, a
+    stage needs a stated verification to clear, and "welcome back" can't be farmed.
+    """
+
+    PLAN = {
+        "title": "Lab 4", "course": "cs101", "due": "next friday",
+        "summary": "Submit a working iterator.",
+        "distraction": {"likely": "games", "barrier": "close the launcher"},
+        "stages": [
+            {"quest": "Implement erase()", "target_min": 90, "done_when": "tests pass",
+             "starter": "Open iterator.cpp", "checkpoints": ["Write a failing test", "Fix erase"],
+             "reward": "Walk"},
+            {"quest": "Submit", "checkpoints": ["Zip and upload"]},
+            {"quest": "", "checkpoints": ["dropped: no title"]},
+        ],
+        "backlog": ["Refactor later"],
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        dashboard_app.app.config["TESTING"] = True
+        cls.client = dashboard_app.app.test_client()
+
+    def setUp(self):
+        import tempfile
+        import quests
+        self._q = quests
+        self._orig = quests.QUESTS_DIR
+        self._tmp = tempfile.TemporaryDirectory()
+        quests.QUESTS_DIR = Path(self._tmp.name) / ".quests"
+
+    def tearDown(self):
+        self._q.QUESTS_DIR = self._orig
+        self._tmp.cleanup()
+
+    def _ready(self):
+        q = self._q.create_quest("Implement the iterator erase case")
+        return self._q.apply_plan(q["id"], self.PLAN)
+
+    def test_plan_is_validated_not_trusted(self):
+        q = self._ready()
+        self.assertEqual(q["status"], "active")
+        self.assertEqual(len(q["stages"]), 2)             # the untitled stage is dropped
+        self.assertEqual(q["stages"][0]["target_min"], 45)  # clamped
+        self.assertEqual(q["due"], "")                    # an unparseable date is never kept
+        self.assertEqual(q["course"], "cs101")
+        with self.assertRaises(self._q.QuestStoreError):
+            self._q.apply_plan(q["id"], {"stages": []})
+
+    def test_forged_stages_keep_at_most_four_checkpoints_and_bank_the_rest(self):
+        q = self._q.create_quest("x")
+        plan = dict(self.PLAN, stages=[{"quest": "Big stage", "checkpoints": [f"cp {i}" for i in range(6)]}])
+        q = self._q.apply_plan(q["id"], plan)
+        self.assertEqual([c["text"] for c in q["stages"][0]["checkpoints"]], ["cp 0", "cp 1", "cp 2", "cp 3"])
+        self.assertEqual(q["backlog"][-2:], ["Stage 1: cp 4", "Stage 1: cp 5"])
+        self.assertNotIn("_overflow", q["stages"][0])
+
+    def test_user_due_date_beats_the_model(self):
+        q = self._q.create_quest("x", due="2026-11-02")
+        q = self._q.apply_plan(q["id"], dict(self.PLAN, due="2026-12-25"))
+        self.assertEqual(q["due"], "2026-11-02")
+
+    def test_xp_bonuses_are_awarded_once_and_never_taken_back(self):
+        q = self._ready()
+        qid, cp = q["id"], q["stages"][0]["checkpoints"][0]["id"]
+        self.assertEqual(self._q.act(qid, "start", stage=0)["award"]["xp"], 5)
+        self.assertIsNone(self._q.act(qid, "start", stage=0)["award"])
+        self.assertEqual(self._q.act(qid, "check", stage=0, checkpoint=cp, done=True)["award"]["xp"], 10)
+        out = self._q.act(qid, "check", stage=0, checkpoint=cp, done=False)
+        self.assertEqual(out["quest"]["xp"], 15)          # unchecking keeps the XP
+        self.assertIsNone(self._q.act(qid, "check", stage=0, checkpoint=cp, done=True)["award"])
+        self.assertEqual(self._q.load_quest(qid)["xp"], 15)
+
+    def test_finishing_needs_proof_and_advances_to_the_next_stage(self):
+        q = self._ready()
+        with self.assertRaises(self._q.QuestStoreError):
+            self._q.act(q["id"], "finish", stage=0, proof="")
+        out = self._q.act(q["id"], "finish", stage=0, proof="focused tests pass")
+        self.assertEqual(out["award"]["xp"], 20)
+        self.assertEqual(out["reward"], "Walk")
+        self.assertEqual(out["quest"]["active_stage"], 1)
+        self.assertIsNone(self._q.act(q["id"], "finish", stage=0, proof="again")["award"])
+        done = self._q.act(q["id"], "finish", stage=1, proof="uploaded")
+        self.assertEqual(done["quest"]["status"], "complete")
+
+    def test_resume_is_a_welcome_back_not_a_farm(self):
+        q = self._ready()
+        first = self._q.act(q["id"], "resume")
+        self.assertEqual(first["award"]["xp"], 5)
+        self.assertEqual(first["next_action"], "Open iterator.cpp")
+        self.assertIsNone(self._q.act(q["id"], "resume")["award"])
+
+    def test_session_closes_out_with_its_xp(self):
+        # Breaks are offered by elapsed time in the page now, not at 50 XP, so
+        # the store no longer flags a celebration.
+        q = self._ready()
+        for i in range(6):
+            out = self._q.act(q["id"], "lesson", text=f"lesson number {i}")
+            self.assertNotIn("celebrate", out["award"])
+        self._q.act(q["id"], "finish", stage=0, proof="tests pass")   # 30 + 20 = 50
+        out = self._q.act(q["id"], "session_end")
+        self.assertEqual(out["closeout"]["xp"], 50)
+        self.assertIsNone(out["quest"]["session"])
+        self.assertTrue(self._q.load_quest(q["id"])["session"] is None)
+
+    # ── Learn stages: prediction, closed-notes recall, spaced review ──
+
+    LEARN_PLAN = {
+        "title": "Lab 6", "stages": [
+            {"quest": "Understand push and pop", "kind": "learn", "first": "example",
+             "predict": "What's the runtime of push?", "checkpoints": ["Trace push on paper"],
+             "recall": [{"q": "What does push do to head?", "a": "New node points at old head; head = node."},
+                        {"q": "Runtime of pop?", "a": "O(1)"},
+                        {"q": "Third", "a": "x"}, {"q": "Fourth is over the cap", "a": "y"}]},
+            {"quest": "Submit the lab", "kind": "learn", "checkpoints": ["Zip and upload"]},
+            {"quest": "Email the TA", "kind": "do", "recall": [{"q": "dropped on a do stage"}],
+             "checkpoints": ["Send it"]},
+        ],
+    }
+
+    def _learn(self, due=""):
+        q = self._q.create_quest("Stack lab", due=due)
+        return self._q.apply_plan(q["id"], self.LEARN_PLAN)
+
+    def test_stages_are_learn_or_do_and_recall_is_capped(self):
+        q = self._learn()
+        s0, s1, s2 = q["stages"]
+        self.assertEqual((s0["kind"], s1["kind"], s2["kind"]), ("learn", "learn", "do"))
+        self.assertEqual(len(s0["recall"]), 3)               # PLAN_RECALL
+        self.assertEqual(s0["first"], "example")
+        self.assertEqual(s2["recall"], [])                   # do stages never carry recall
+        old = self._ready()                                  # a plan without kinds → do stages
+        self.assertEqual([s["kind"] for s in old["stages"]], ["do", "do"])
+
+    def test_recall_answers_never_reach_the_page_before_an_attempt(self):
+        q = self._learn()
+        page = self.client.get(f"/api/quests/{q['id']}").get_json()
+        self.assertTrue(all(k["a"] == "" for k in page["stages"][0]["recall"]))
+        self.assertNotIn("New node points", json.dumps(page))
+        k = q["stages"][0]["recall"][0]["id"]
+        out = self.client.post(f"/api/quests/{q['id']}/act", json={
+            "action": "recall_attempt", "stage": 0, "recall": k, "text": "head moves to the new node"}).get_json()
+        self.assertIn("New node points", out["recall"]["a"])                   # revealed after trying
+        self.assertIn("New node points", out["quest"]["stages"][0]["recall"][0]["a"])
+        self.assertEqual(out["quest"]["stages"][0]["recall"][1]["a"], "")      # the others stay hidden
+
+    def test_learn_stage_needs_the_recall_check_before_it_clears(self):
+        q = self._learn()
+        with self.assertRaises(self._q.QuestStoreError) as ctx:
+            self._q.act(q["id"], "finish", stage=0, proof="traced it")
+        self.assertEqual(ctx.exception.status, 409)
+        for k in q["stages"][0]["recall"]:
+            self._q.act(q["id"], "recall_attempt", stage=0, recall=k["id"], blank=True)
+        self.assertEqual(self._q.act(q["id"], "finish", stage=0, proof="traced it")["award"]["xp"], 20)
+        # A do stage clears on proof alone.
+        self._q.act(q["id"], "finish", stage=1, proof="uploaded")
+        self.assertEqual(self._q.act(q["id"], "finish", stage=2, proof="sent")["award"]["xp"], 20)
+
+    def test_recall_xp_rewards_the_attempt_not_the_grade(self):
+        q = self._learn()
+        k0, k1 = (k["id"] for k in q["stages"][0]["recall"][:2])
+        a = self._q.act(q["id"], "recall_attempt", stage=0, recall=k0, text="wrong guess")
+        self.assertEqual(a["award"]["xp"], 10)
+        self.assertIsNone(self._q.act(q["id"], "recall_attempt", stage=0, recall=k0, text="again")["award"])
+        self.assertIsNone(self._q.act(q["id"], "recall_attempt", stage=0, recall=k1, blank=True)["award"])
+        with self.assertRaises(self._q.QuestStoreError):
+            self._q.act(q["id"], "recall_attempt", stage=0, recall=k1, text="")   # neither typed nor blank
+        before = self._q.load_quest(q["id"])["xp"]
+        self._q.act(q["id"], "recall_grade", stage=0, recall=k0, grade="missed")
+        self._q.act(q["id"], "recall_grade", stage=0, recall=k1, grade="got")
+        self.assertEqual(self._q.load_quest(q["id"])["xp"], before)           # grading pays nothing
+
+    def test_graded_recall_becomes_spaced_review_cards(self):
+        import datetime as dt
+        today = dt.date.today()
+        q = self._learn(due=(today + dt.timedelta(days=21)).isoformat())
+        k0, k1 = (k["id"] for k in q["stages"][0]["recall"][:2])
+        for k in (k0, k1):
+            self._q.act(q["id"], "recall_attempt", stage=0, recall=k, text="an attempt")
+        self._q.act(q["id"], "recall_grade", stage=0, recall=k0, grade="got")
+        self._q.act(q["id"], "recall_grade", stage=0, recall=k1, grade="missed")
+        self._q.act(q["id"], "recall_grade", stage=0, recall=k0, grade="got")   # regrading adds no card
+        cards = self._q.load_quest(q["id"])["reviews"]
+        self.assertEqual(len(cards), 2)
+        due = {c["recall"]: c["due"] for c in cards}
+        self.assertEqual(due[k0], (today + dt.timedelta(days=1)).isoformat())  # first relearning: next day
+        self.assertEqual(due[k1], (today + dt.timedelta(days=1)).isoformat())  # missed: tomorrow
+
+    def test_review_gap_expands_and_the_due_date_only_caps_it(self):
+        import datetime as dt
+        today = dt.date(2026, 11, 2)
+        self.assertEqual([self._q.review_gap(s, "", today) for s in range(4)], [1, 3, 7, 7])
+        # A far due date no longer pushes a fresh card's first review out weeks.
+        self.assertEqual([self._q.review_gap(s, "2027-01-31", today) for s in range(3)], [1, 3, 7])  # 90 days
+        self.assertEqual([self._q.review_gap(s, "2026-11-23", today) for s in range(3)], [1, 3, 3])  # 21 days → cap 3
+        self.assertEqual(self._q.review_gap(2, "2026-11-04", today), 1)       # never after the day before
+        self.assertEqual(self._q.review_gap(1, "2026-10-01", today), 3)       # past due → base gaps
+
+    def test_successive_relearning_retires_a_card_after_three_spaced_hits(self):
+        q = self._learn()
+        k = q["stages"][0]["recall"][0]["id"]
+        self._q.act(q["id"], "recall_attempt", stage=0, recall=k, text="attempt")
+        self._q.act(q["id"], "recall_grade", stage=0, recall=k, grade="got")
+        vid = self._q.load_quest(q["id"])["reviews"][0]["id"]
+        with mock.patch.object(self._q, "_today", return_value=self._q._today() + __import__("datetime").timedelta(days=30)):
+            self.assertEqual(len(self._q.due_reviews()), 1)
+            first = self._q.act(q["id"], "review", card=vid, text="my answer")
+            self.assertEqual(first["award"]["xp"], 25)
+            self.assertIn("New node points", first["review"]["answer"])
+            missed = self._q.act(q["id"], "review_grade", card=vid, grade="missed")["card"]
+            self.assertEqual(missed["step"], 0)                                 # still due today
+            self.assertEqual(len(self._q.due_reviews()), 1)
+            again = self._q.act(q["id"], "review", card=vid, text="better answer")
+            self.assertIsNone(again["award"])                                   # once per card per day
+            got = self._q.act(q["id"], "review_grade", card=vid, grade="got")["card"]
+            self.assertEqual(got["step"], 1)
+            self.assertEqual(self._q.due_reviews(), [])
+        totals = self._q.list_quests()["totals"]
+        self.assertEqual((totals["delayed_n"], totals["delayed_pct"]), (1, 0))   # the retry isn't counted
+        stored = self._q.load_quest(q["id"])     # fast-forward: two spaced hits already in
+        stored["reviews"][0]["step"] = 2
+        stored["reviews"][0]["pending"] = "x"
+        self._q._write(stored)
+        done = self._q.act(q["id"], "review_grade", card=vid, grade="got")["card"]
+        self.assertTrue(done["retired"])
+        with self.assertRaises(self._q.QuestStoreError):
+            self._q.act(q["id"], "review", card=vid, text="once more")
+
+    def test_due_reviews_interleave_and_end_on_the_best_learned_card(self):
+        a, b = self._learn(), self._learn()
+        for q in (a, b):
+            for k in q["stages"][0]["recall"][:2]:
+                self._q.act(q["id"], "recall_attempt", stage=0, recall=k["id"], text="try")
+                self._q.act(q["id"], "recall_grade", stage=0, recall=k["id"], grade="missed")
+        stored = self._q.load_quest(a["id"])
+        stored["reviews"][0]["step"] = 2
+        self._q._write(stored)
+        import datetime as dt
+        with mock.patch.object(self._q, "_today", return_value=dt.date.today() + dt.timedelta(days=2)):
+            cards = self._q.due_reviews()
+        self.assertEqual(len(cards), 4)
+        self.assertNotEqual(cards[0]["qid"], cards[1]["qid"])                   # interleaved
+        self.assertEqual(cards[-1]["step"], 2)                                  # likely success last
+        self.assertTrue(all("answer" not in c for c in cards))
+
+    def test_review_runs_record_calibration(self):
+        r = self.client.post("/api/quests/reviews", json={"predicted": 4, "total": 5, "correct": 2})
+        self.assertEqual(r.status_code, 200)
+        bad = self.client.post("/api/quests/reviews", json={"predicted": 9, "total": 5, "correct": 2})
+        self.assertEqual(bad.status_code, 400)
+        totals = self._q.list_quests()["totals"]
+        self.assertEqual((totals["predicted_pct"], totals["actual_pct"]), (80, 40))
+
+    def test_prediction_is_kept_on_learn_stages_only(self):
+        q = self._learn()
+        self._q.act(q["id"], "start", stage=0, text="O(n) I think")
+        self._q.act(q["id"], "start", stage=2, text="ignored on a do stage")
+        q = self._q.load_quest(q["id"])
+        self.assertEqual(q["stages"][0]["prediction"], "O(n) I think")
+        self.assertEqual(q["stages"][2]["prediction"], "")
+
+    def test_adding_recall_turns_a_stage_into_a_learn_stage(self):
+        q = self._ready()
+        out = self._q.act(q["id"], "add_recall", stage=0, text="Why does erase return an iterator?",
+                          answer="So the caller can keep iterating safely.")
+        self.assertEqual(out["quest"]["stages"][0]["kind"], "learn")
+        self.assertEqual(out["quest"]["stages"][0]["recall"][0]["a"], "")      # hidden until tried
+        self._q.act(q["id"], "set_kind", stage=1, kind="learn")
+        with self.assertRaises(self._q.QuestStoreError):
+            self._q.act(q["id"], "set_kind", stage=1, kind="quiz")
+
+    # ── Guide hint ladder ──
+
+    def test_hint_ladder_gates_the_answer_on_an_attempt(self):
+        q = self._learn()
+        self.assertEqual(self._q.hint(q["id"], 0, "next")["level"], 1)
+        with self.assertRaises(self._q.QuestStoreError) as ctx:
+            self._q.hint(q["id"], 0, "answer")
+        self.assertEqual(ctx.exception.status, 409)
+        self._q.hint(q["id"], 0, "attempt")
+        self.assertEqual(self._q.hint(q["id"], 0, "answer")["level"], 4)
+        cp = q["stages"][0]["checkpoints"][0]["id"]
+        self._q.act(q["id"], "check", stage=0, checkpoint=cp, done=True)        # new problem
+        h = self._q.load_quest(q["id"])["stages"][0]["hint"]
+        self.assertEqual((h["level"], h["attempted"], h["max"]), (0, False, 4))
+
+    def test_rapid_hint_requests_switch_to_a_worked_example(self):
+        q = self._learn()
+        levels = [self._q.hint(q["id"], 1, "next") for _ in range(3)]
+        self.assertEqual([h["level"] for h in levels], [1, 2, 3])
+        self.assertTrue(levels[-1]["rapid"])
+        bypass = self._q.hint(q["id"], 1, "bypass")
+        self.assertEqual((bypass["level"], bypass["bypass"]), (4, 1))
+        self.assertEqual(self._q.list_quests()["totals"]["bypasses"], 1)
+
+    def test_guide_system_carries_the_rung_and_hides_recall_answers(self):
+        q = self._learn()
+        system = dashboard_app._quest_chat_system(self._q.load_quest(q["id"]), "", {"level": 1})
+        self.assertIn("Hint level 1", system)
+        self.assertIn("worked example", system)                  # first: example
+        self.assertIn("Runtime of pop?", system)                  # prompts are listed…
+        self.assertNotIn("New node points", system)               # …answers never are
+        self.assertIn("TEACH-BACK", dashboard_app._quest_chat_system(q, "teach"))
+        done = self._ready()
+        self.assertIn("DO stage", dashboard_app._quest_chat_system(done))
+
+    def test_chat_route_refuses_the_answer_before_an_attempt(self):
+        q = self._learn()
+        r = self.client.post(f"/api/quests/{q['id']}/chat",
+                             json={"message": "Just give me the answer", "tier": "smart", "hint": "answer"})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self._q.load_quest(q["id"])["chat"], [])
+
+    def test_unready_quests_refuse_actions(self):
+        q = self._q.create_quest("still forging")
+        with self.assertRaises(self._q.QuestStoreError) as ctx:
+            self._q.act(q["id"], "start", stage=0)
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_bad_ids_never_touch_the_filesystem(self):
+        for bad in ("../../etc/passwd", "q_xyz", "", "q_" + "0" * 31 + "/"):
+            with self.subTest(qid=bad):
+                self.assertEqual(self.client.get(f"/api/quests/{bad}").status_code in (400, 404), True)
+        q = self._ready()
+        self.assertIn(self.client.get(f"/api/quests/{q['id']}/files/r_..%2F..%2Fx").status_code, (400, 404))
+
+    def test_upload_then_serve_a_lecture_screenshot(self):
+        q = self._ready()
+        r = self.client.post(f"/api/quests/{q['id']}/files", data={
+            "files": (io.BytesIO(b"\x89PNG fake"), "slide 3.png")},
+            content_type="multipart/form-data")
+        self.assertEqual(r.status_code, 200)
+        rec = r.get_json()["resources"][0]
+        self.assertEqual(rec["kind"], "file")
+        got = self.client.get(f"/api/quests/{q['id']}/files/{rec['id']}")
+        self.assertEqual(got.status_code, 200)
+        self.assertEqual(got.data, b"\x89PNG fake")
+        got.close()
+        bad = self.client.post(f"/api/quests/{q['id']}/files", data={
+            "files": (io.BytesIO(b"MZ"), "run.exe")}, content_type="multipart/form-data")
+        self.assertEqual(bad.status_code, 400)
+
+    def test_create_route_forges_in_the_background(self):
+        plan = json.dumps(self.PLAN)
+        with mock.patch.object(dashboard_app.router, "chat",
+                               return_value={"reply": "Here you go:\n" + plan}), \
+             mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
+            r = self.client.post("/api/quests", data={
+                "assignment": "Lab 4: iterator erase", "tier": "smart"})
+            self.assertEqual(r.status_code, 200)
+            qid = r.get_json()["id"]
+            self.assertEqual(r.get_json()["status"], "forging")
+            kwargs = fake_thread.call_args.kwargs
+            kwargs["target"](*kwargs["args"])               # run the forge inline
+        q = self._q.load_quest(qid)
+        self.assertEqual(q["status"], "active")
+        self.assertEqual(q["stages"][0]["title"], "Implement erase()")
+
+    def test_forge_failure_is_reported_not_stuck(self):
+        q = self._q.create_quest("x")
+        with mock.patch.object(dashboard_app.router, "chat", return_value={"reply": "no json"}):
+            dashboard_app._quest_forge_worker(q["id"], "smart", None)
+        q = self._q.load_quest(q["id"])
+        self.assertEqual(q["status"], "error")
+        self.assertTrue(q["error"])
+
+    def test_forge_repairs_a_prose_plan_into_json(self):
+        # The claude tier once answered with a markdown quest list despite the
+        # JSON-only system prompt; one conversion turn recovers it.
+        q = self._q.create_quest("x")
+        replies = [{"reply": "**Quest 1: Implement erase** — open the file…"},
+                   {"reply": json.dumps(self.PLAN)}]
+        with mock.patch.object(dashboard_app.router, "chat", side_effect=replies) as chat:
+            dashboard_app._quest_forge_worker(q["id"], "claude", None)
+        self.assertEqual(chat.call_count, 2)
+        self.assertIn("Quest 1: Implement erase", chat.call_args_list[1].args[0][0]["content"])
+        self.assertEqual(self._q.load_quest(q["id"])["status"], "active")
+
+    def test_claude_system_prompt_travels_as_a_file_not_an_argument(self):
+        # cmd.exe (the npm claude.CMD shim) truncates an argument at its first
+        # newline, which silently dropped the quest context from every turn.
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            flag = cmd.index("--system-prompt-file")
+            seen["path"] = cmd[flag + 1]
+            seen["text"] = Path(seen["path"]).read_text(encoding="utf-8")
+            seen["argv_has_newline"] = any("\n" in str(a) for a in cmd)
+            return mock.Mock(returncode=0, stdout=json.dumps({"result": "ok"}), stderr="")
+
+        with mock.patch.object(dashboard_app.router, "_claude_cli_path", return_value="claude"), \
+             mock.patch.object(dashboard_app.router.subprocess, "run", side_effect=fake_run):
+            dashboard_app.router.chat([{"role": "user", "content": "hi"}], tier="claude",
+                                      system="line one\nline two")
+        self.assertEqual(seen["text"], "line one\nline two")
+        self.assertFalse(seen["argv_has_newline"])
+        self.assertFalse(Path(seen["path"]).exists())      # cleaned up after the call
+
+    def test_guide_reply_records_only_real_sources(self):
+        q = self._ready()
+        reply = (
+            "Look at the home note.\n```resources\n"
+            '[{"type": "vault", "path": "Home.md", "title": "Vault home"},'
+            ' {"type": "vault", "path": "../../outside.md"},'
+            ' {"type": "vault", "path": "made/up/note.md"},'
+            ' {"type": "url", "url": "javascript:alert(1)"},'
+            ' {"type": "url", "url": "https://example.com/doc", "title": "Docs"}]\n```\n'
+            '```quest\n{"add_checkpoints": ["Open the file"], "next_action": "Read line 1"}\n```'
+        )
+        steps = [{"type": "tool", "tool": "read_note", "input": {"path": "Home.md"}},
+                 {"type": "tool", "tool": "fetch_url", "input": {"url": "https://example.org/a"}}]
+        out = dashboard_app._quest_chat_finalize(q["id"], reply, steps, "m")
+        self.assertEqual(out, "Look at the home note.")
+        saved = self._q.load_quest(q["id"])
+        targets = sorted(r.get("path") or r.get("url") for r in saved["resources"])
+        self.assertEqual(targets, ["Home.md", "https://example.com/doc", "https://example.org/a"])
+        home = next(r for r in saved["resources"] if r.get("path") == "Home.md")
+        self.assertEqual(home["name"], "Vault home")       # cited title wins the dedupe
+        msg = saved["chat"][-1]
+        self.assertEqual(msg["role"], "assistant")
+        self.assertEqual(len(msg["resources"]), 3)
+        self.assertEqual(msg["proposal"]["add_checkpoints"], ["Open the file"])
+        self.assertEqual(msg["proposal"]["add_recall"], [])
+        dashboard_app._quest_chat_finalize(q["id"], 'ok\n```quest\n{"add_recall": [{"q": "Why O(1)?", "a": "No traversal."}, {"a": "no q"}]}\n```', [], "m")
+        self.assertEqual(self._q.load_quest(q["id"])["chat"][-1]["proposal"]["add_recall"],
+                         [{"q": "Why O(1)?", "a": "No traversal."}])
+
+    def test_chat_route_runs_in_research_mode_with_a_finalizer(self):
+        q = self._ready()
+        launched = []
+
+        class FakeThread:
+            def __init__(self, **kwargs):
+                launched.append(kwargs)
+
+            def start(self):
+                pass
+
+        with mock.patch.object(dashboard_app.threading, "Thread", FakeThread):
+            r = self.client.post(f"/api/quests/{q['id']}/chat",
+                                 json={"message": "What is erase?", "tier": "smart"})
+        run_id = r.get_json().get("run_id")
+        with dashboard_app._CHAT_STREAMS_LOCK:
+            dashboard_app._CHAT_STREAMS.pop(run_id, None)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(launched[0]["target"], dashboard_app._chat_stream_worker)
+        self.assertTrue(launched[0]["kwargs"]["research"])
+        self.assertIn("Implement erase()", launched[0]["args"][2])   # quest state in system
+        self.assertEqual(self._q.load_quest(q["id"])["chat"][-1]["content"], "What is erase?")
+
+    def test_research_mode_puts_api_tiers_on_the_read_only_loop_with_web(self):
+        with mock.patch.object(dashboard_app.agent, "chat_vault",
+                               return_value={"reply": "ok", "model": "m"}) as loop:
+            dashboard_app._run_chat_turn([{"role": "user", "content": "hi"}], "smart",
+                                         research=True)
+        self.assertFalse(loop.call_args.kwargs["allow_write"])
+        self.assertIn("web_search", loop.call_args.kwargs["extra_tools"])
+
+    def test_add_quest_chat_tool_lands_on_the_board(self):
+        with mock.patch.object(dashboard_app, "quest_forge_start") as forge:
+            out = agent.TOOL_FNS["add_quest"](assignment="Problem set 5", due="2026-11-03")
+        self.assertIn("Quests tab", out)
+        forge.assert_called_once()
+        listed = self._q.list_quests()["quests"]
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["due"], "2026-11-03")
+        self.assertIn("add_quest", agent.CHAT_TOOLS)
+
+    def test_revision_rides_on_the_vault_poll(self):
+        before = self._q.revision()
+        self._ready()
+        self.assertNotEqual(before, self._q.revision())
+        d = self.client.get("/api/vault-revision").get_json()
+        self.assertEqual(d["quests"], self._q.revision())
+
+
+class ArcStoreTests(unittest.TestCase):
+    """Arcs — long learning goals (arcs.py + /api/arcs): probe → concept map →
+    quests forged just in time. Answers stay hidden until answered, the map is
+    always a DAG, and concept status is derived from the linked quests."""
+
+    PROBE = {"title": "Transformers", "items": [
+        {"concept": "matrix multiply", "level": 1, "kind": "choice", "q": "Shape of AB?",
+         "options": ["m×p", "n×n", "m×n", "p×m"], "answer": 0, "why": "inner dims cancel"},
+        {"concept": "softmax", "level": 2, "kind": "recall", "q": "What does softmax output?",
+         "answer": "A probability distribution", "why": "sums to one"},
+        {"concept": "chain rule", "level": 1, "q": "d/dx f(g(x))?",
+         "options": ["f'(g(x))g'(x)", "f'(x)g'(x)"], "answer": "f'(g(x))g'(x)"},
+        {"concept": "bad", "kind": "choice", "q": "No options"},                 # dropped
+        {"concept": "bad", "kind": "recall", "q": "No answer"},                  # dropped
+        {"concept": "bad", "kind": "choice", "q": "Bad index", "options": ["a", "b"], "answer": 7},
+    ]}
+    PLAN = {"edge": "Knows linear algebra; attention is new.", "concepts": [
+        {"id": "matmul", "title": "Matrix multiply", "claim": "AB rows mix B rows", "known": True},
+        {"id": "dot-sim", "title": "Dot product as similarity", "claim": "q·k is large when aligned",
+         "premises": ["matmul"], "minutes": 10},
+        {"id": "softmax", "title": "Softmax weights", "claim": "softmax turns scores into weights",
+         "premises": ["Dot-Sim"], "minutes": 10},
+        {"id": "attention", "title": "Attention", "claim": "output = weights × V",
+         "premises": ["softmax", "dot-sim", "attention", "ghost"], "minutes": 20},
+        {"id": "loop-a", "title": "Loop A", "premises": ["loop-b"]},
+        {"id": "loop-b", "title": "Loop B", "premises": ["loop-a"]},
+        {"title": ""},                                                           # dropped
+    ]}
+
+    @classmethod
+    def setUpClass(cls):
+        dashboard_app.app.config["TESTING"] = True
+        cls.client = dashboard_app.app.test_client()
+
+    def setUp(self):
+        import tempfile
+        import arcs
+        import quests
+        self._a, self._q = arcs, quests
+        self._orig = quests.QUESTS_DIR
+        self._tmp = tempfile.TemporaryDirectory()
+        quests.QUESTS_DIR = Path(self._tmp.name) / ".quests"
+
+    def tearDown(self):
+        self._q.QUESTS_DIR = self._orig
+        self._tmp.cleanup()
+
+    def _probed(self):
+        a = self._a.create_arc("Understand the transformer architecture", pace=3)
+        return self._a.apply_probe(a["id"], self.PROBE)
+
+    def _planned(self):
+        a = self._probed()
+        return self._a.apply_plan(a["id"], self.PLAN)
+
+    def _ids(self, a):
+        return [c["id"] for c in a["concepts"]]
+
+    def test_probe_is_validated_and_ordered_foundations_first(self):
+        a = self._probed()
+        self.assertEqual(a["title"], "Transformers")
+        self.assertEqual([p["concept"] for p in a["probe"]], ["matrix multiply", "chain rule", "softmax"])
+        self.assertEqual(a["probe"][1]["answer"], 0)        # option text resolved to its index
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.apply_probe(a["id"], {"items": self.PROBE["items"][3:]})
+
+    def test_probe_answers_stay_hidden_until_answered(self):
+        a = self._probed()
+        page = self._a.load_view(a["id"])
+        self.assertTrue(all(p["answer"] is None and p["why"] == "" for p in page["probe"]))
+        pid = a["probe"][0]["id"]
+        out = self._a.act(a["id"], "answer", probe=pid, choice=2, confidence=70,
+                          thinking="rows times columns, I think n×n")
+        self.assertFalse(out["probe"]["correct"])
+        self.assertEqual(out["probe"]["answer"], 0)         # revealed with the result
+        seen = {p["id"]: p for p in out["arc"]["probe"]}
+        self.assertEqual(seen[pid]["why"], "inner dims cancel")
+        self.assertIsNone(seen[a["probe"][1]["id"]]["answer"])
+        with self.assertRaises(self._q.QuestStoreError):    # once only
+            self._a.act(a["id"], "answer", probe=pid, choice=0)
+        report = self._a.probe_report(self._a.load_arc(a["id"]))
+        self.assertIn("rows times columns", report)
+        self.assertIn("confidence 70%", report)
+        self.assertIn("(not answered)", report)
+
+    def test_recall_probe_is_self_graded_and_dont_know_is_data(self):
+        a = self._probed()
+        recall = next(p for p in a["probe"] if p["kind"] == "recall")
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.act(a["id"], "answer", probe=recall["id"], text="  ")
+        self._a.act(a["id"], "answer", probe=recall["id"], text="weights")
+        self._a.act(a["id"], "grade", probe=recall["id"], grade="partly")
+        choice = a["probe"][0]
+        self._a.act(a["id"], "answer", probe=choice["id"], dont_know=True)
+        full = {p["id"]: p for p in self._a.load_arc(a["id"])["probe"]}
+        self.assertEqual(full[recall["id"]]["grade"], "partly")
+        self.assertEqual(full[choice["id"]]["grade"], "missed")
+        self.assertIn("don't know", self._a.probe_report(self._a.load_arc(a["id"])))
+
+    def test_plan_is_a_dag_with_only_real_premises(self):
+        a = self._planned()
+        self.assertEqual(a["phase"], "plan")
+        by = {c["id"]: c for c in a["concepts"]}
+        self.assertEqual(len(by), 6)
+        self.assertEqual(by["softmax"]["premises"], ["dot-sim"])            # case-normalized
+        self.assertEqual(by["attention"]["premises"], ["softmax", "dot-sim"])  # self + ghost gone
+        self.assertEqual(len(by["loop-a"]["premises"]) + len(by["loop-b"]["premises"]), 1)
+        depth = {c["id"]: c["depth"] for c in self._a.load_view(a["id"])["concepts"]}
+        self.assertEqual((depth["matmul"], depth["dot-sim"], depth["attention"]), (0, 1, 3))
+
+    def test_status_is_derived_and_next_walks_a_short_chain(self):
+        a = self._planned()
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.start_next(a["id"])                     # plan not accepted yet
+        a = self._a.act(a["id"], "accept")["arc"]
+        st = {c["id"]: c["status"] for c in a["concepts"]}
+        self.assertEqual(st["matmul"], "known")
+        self.assertEqual(st["dot-sim"], "ready")
+        self.assertEqual(st["softmax"], "locked")
+        # A short chain fits one quest: 10 + 10 + 20 minutes, three concepts (the cap).
+        self.assertEqual(a["next"], ["dot-sim", "softmax", "attention"])
+        _, picked = self._a.start_next(a["id"])
+        q = self._q.create_quest("brief", arc=a["id"], concepts=[c["id"] for c in picked])
+        self._a.link_quest(a["id"], q["id"], [c["id"] for c in picked])
+        page = self._a.load_view(a["id"])
+        self.assertEqual(page["current_quest"], q["id"])
+        self.assertEqual({c["id"]: c["status"] for c in page["concepts"]}["softmax"], "active")
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.start_next(a["id"])                     # the open quest comes first
+        self._q.update_quest(q["id"], status="complete")
+        st = {c["id"]: c["status"] for c in self._a.load_view(a["id"])["concepts"]}
+        self.assertEqual(st["attention"], "done")
+        self._q.delete_quest(q["id"])                       # deleted quest → back in play
+        st = {c["id"]: c["status"] for c in self._a.load_view(a["id"])["concepts"]}
+        self.assertEqual(st["dot-sim"], "ready")
+
+    def test_replan_keeps_concepts_a_quest_covers(self):
+        a = self._planned()
+        self._a.act(a["id"], "accept")
+        _, picked = self._a.start_next(a["id"])
+        self._a.link_quest(a["id"], self._q.create_quest("b")["id"], ["dot-sim"])
+        a = self._a.apply_plan(a["id"], {"concepts": [
+            {"id": "dot-sim", "title": "Overwritten?"},
+            {"id": "multihead", "title": "Multi-head", "premises": ["dot-sim"]}]})
+        by = {c["id"]: c for c in a["concepts"]}
+        self.assertEqual(by["dot-sim"]["title"], "Dot product as similarity")
+        self.assertEqual(by["multihead"]["premises"], ["dot-sim"])
+        self.assertEqual(a["phase"], "learn")
+
+    def test_edit_remove_and_add_concepts(self):
+        a = self._planned()
+        self._a.act(a["id"], "edit", concept="dot-sim", known=True, title="Dot products")
+        a = self._a.act(a["id"], "remove", concept="softmax")["arc"]
+        by = {c["id"]: c for c in a["concepts"]}
+        self.assertNotIn("softmax", by)
+        self.assertIn("dot-sim", by["attention"]["premises"])  # the chain is kept
+        self.assertEqual(by["dot-sim"]["status"], "known")
+        a = self._a.act(a["id"], "add", title="Positional encoding", premises=["matmul", "nope"])["arc"]
+        added = next(c for c in a["concepts"] if c["title"] == "Positional encoding")
+        self.assertEqual(added["premises"], ["matmul"])
+
+    def test_pace_counts_sessions_against_the_due_date(self):
+        import datetime as dt
+        a = self._planned()
+        self._a.update_arc(a["id"], due=(dt.date.today() + dt.timedelta(days=14)).isoformat())
+        pace = self._a.load_view(a["id"])["pace"]
+        # 10 + 10 + 20 + 10 + 10 minutes left → 3 sessions; 2 weeks × 3/week = 6.
+        self.assertEqual((pace["sessions_needed"], pace["sessions_available"], pace["on_pace"]), (3, 6, True))
+
+    def test_quest_brief_names_the_concepts_and_the_edge(self):
+        a = self._planned()
+        self._a.act(a["id"], "accept")
+        a, picked = self._a.start_next(a["id"])
+        brief = self._a.quest_brief(a, picked)
+        self.assertIn("Dot product as similarity: q·k is large when aligned", brief)
+        self.assertIn("Already understood", brief)
+        self.assertIn("attention is new", brief)
+
+    def test_routes_run_probe_plan_and_next_in_the_background(self):
+        with mock.patch.object(dashboard_app.router, "chat",
+                               return_value={"reply": json.dumps(self.PROBE)}), \
+             mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
+            r = self.client.post("/api/arcs", json={"goal": "Understand transformers", "tier": "smart"})
+            self.assertEqual(r.status_code, 200)
+            aid = r.get_json()["id"]
+            self.assertEqual(r.get_json()["job"]["kind"], "probe")
+            kw = fake_thread.call_args.kwargs
+            kw["target"](*kw["args"])
+        a = self.client.get(f"/api/arcs/{aid}").get_json()
+        self.assertIsNone(a["job"])
+        self.assertEqual(len(a["probe"]), 3)
+        self.assertEqual(self.client.post(f"/api/arcs/{aid}/act", json={"action": "plan"}).status_code, 409)
+        pid = a["probe"][0]["id"]
+        self.client.post(f"/api/arcs/{aid}/act", json={"action": "answer", "probe": pid, "choice": 0})
+        with mock.patch.object(dashboard_app.router, "chat",
+                               return_value={"reply": json.dumps(self.PLAN)}) as chat, \
+             mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
+            r = self.client.post(f"/api/arcs/{aid}/act", json={"action": "plan", "note": "math focus"})
+            self.assertEqual(r.get_json()["arc"]["job"]["kind"], "plan")
+            again = self.client.post(f"/api/arcs/{aid}/act", json={"action": "plan"})
+            self.assertEqual(again.status_code, 409)               # double-click guard
+            kw = fake_thread.call_args_list[0].kwargs
+            kw["target"](*kw["args"])
+        prompt = chat.call_args.args[0][0]["content"]
+        self.assertIn("math focus", prompt)
+        self.assertIn("(correct)", prompt)
+        self.client.post(f"/api/arcs/{aid}/act", json={"action": "accept"})
+        with mock.patch.object(dashboard_app, "quest_forge_start") as forge, \
+             mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
+            self.client.post(f"/api/arcs/{aid}/act", json={"action": "next"})
+            kw = fake_thread.call_args.kwargs
+            kw["target"](*kw["args"])
+        a = self.client.get(f"/api/arcs/{aid}").get_json()
+        qid = a["current_quest"]
+        self.assertTrue(qid)
+        forge.assert_called_once()
+        q = self._q.load_quest(qid)
+        self.assertEqual((q["arc"], q["status"]), (aid, "forging"))
+        self.assertIn("Dot product as similarity", q["assignment"])
+        listed = self.client.get("/api/arcs").get_json()
+        self.assertEqual(listed["arcs"][0]["done"], 1)            # matmul, known
+        self.assertEqual(listed["rev"], self._q.revision())
+
+    def test_probe_failure_lands_on_the_arc(self):
+        a = self._a.create_arc("x")
+        with mock.patch.object(dashboard_app.router, "chat", return_value={"reply": "no json"}):
+            dashboard_app._arc_probe_worker(a["id"], "smart", None)
+        job = self._a.load_arc(a["id"])["job"]
+        self.assertEqual(job["kind"], "probe")
+        self.assertTrue(job["error"])
+        with mock.patch.object(dashboard_app.threading, "Thread"):
+            r = self.client.post(f"/api/arcs/{a['id']}/act", json={"action": "reprobe"})
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.get_json()["arc"]["job"]["error"])
+
+    # ── Long arcs: sections, projects, follow-up probes, strength, practice ──
+
+    BIG_PLAN = {"edge": "Strong C and control; no linear algebra.", "sections": [
+        {"id": "math", "title": "Math gap", "why": "frames and transforms"},
+        {"id": "rl", "title": "RL in simulation", "why": "policies from reward"},
+        {"title": "RL in simulation"},                                   # duplicate title → own slug
+    ], "concepts": [
+        {"id": "vectors", "section": "math", "title": "Vectors", "known": True},
+        {"id": "rotations", "section": "math", "title": "Rotation matrices", "premises": ["vectors"]},
+        {"id": "transforms", "section": "math", "title": "Homogeneous transforms",
+         "premises": ["rotations"], "minutes": 20},
+        {"id": "fk-project", "section": "math", "kind": "do", "title": "FK for a 2-link arm",
+         "claim": "Plot reachable points of a 2-link arm", "premises": ["transforms"], "minutes": 400},
+        {"id": "mdp", "section": "rl", "title": "MDPs", "outline": True, "premises": ["vectors"]},
+        {"id": "ppo", "section": "rl", "title": "PPO", "outline": True, "premises": ["mdp"]},
+        {"id": "stray", "section": "nope", "title": "Lands in the first section"},
+    ]}
+
+    def _big(self, accept=True):
+        a = self._probed()
+        a = self._a.apply_plan(a["id"], self.BIG_PLAN)
+        if accept:
+            a = self._a.act(a["id"], "accept")["arc"]
+        return a
+
+    def _finish(self, aid, picked, stages=None):
+        """Create, link and complete a quest covering `picked`."""
+        q = self._q.create_quest("brief", arc=aid, concepts=[c["id"] for c in picked])
+        if stages:
+            self._q.apply_plan(q["id"], {"stages": stages})
+        self._a.link_quest(aid, q["id"], [c["id"] for c in picked])
+        self._q.update_quest(q["id"], status="complete")
+        return q["id"]
+
+    def test_sections_outline_and_projects_shape_the_next_quest(self):
+        a = self._big()
+        by = {c["id"]: c for c in a["concepts"]}
+        self.assertEqual([s["id"] for s in a["sections"]], ["math", "rl", "rl-in-simulation"])
+        self.assertEqual(by["stray"]["section"], "math")
+        self.assertEqual(by["fk-project"]["minutes"], 240)               # do minutes clamp
+        self.assertTrue(by["mdp"]["outline"])
+        self.assertEqual(a["detail_needed"], "")                         # math isn't reached yet
+        # Outline concepts are never forged, and a project ends a learn batch.
+        self.assertEqual(a["next"], ["rotations", "transforms"])
+        aid = a["id"]
+        _, picked = self._a.start_next(aid)
+        self._finish(aid, picked)
+        a = self._a.load_view(aid)
+        self.assertEqual(a["next"], ["fk-project"])                      # a project is its own quest
+        self.assertEqual(a["detail_needed"], "")                         # fk-project and stray remain
+        a2, picked = self._a.start_next(aid)
+        self.assertIn("hands-on PROJECT", self._a.quest_brief(a2, picked))
+        self._finish(aid, picked)
+        _, picked = self._a.start_next(aid)
+        self.assertEqual([c["id"] for c in picked], ["stray"])
+        qid = self._q.create_quest("brief")["id"]
+        self._a.link_quest(aid, qid, ["stray"])
+        self.assertEqual(self._a.load_view(aid)["detail_needed"], "rl")  # last math quest open → offer rl
+        self._q.update_quest(qid, status="complete")
+        with self.assertRaises(self._q.QuestStoreError) as err:          # only outline left
+            self._a.start_next(aid)
+        self.assertIn("RL in simulation", err.exception.message)
+
+    def test_a_section_plan_replaces_only_its_outline(self):
+        a = self._big()
+        self._a.claim_job(a["id"], "plan", section="rl")
+        a = self._a.apply_plan(a["id"], {"concepts": [
+            {"id": "mdp", "title": "MDPs in detail", "premises": ["vectors"]},
+            {"id": "returns", "title": "Discounted return", "premises": ["mdp", "transforms"]},
+            {"id": "sneaky", "section": "math", "title": "Forced into rl"}]}, section="rl")
+        by = {c["id"]: c for c in a["concepts"]}
+        self.assertNotIn("ppo", by)                                      # outline replaced
+        self.assertEqual(by["mdp"]["title"], "MDPs in detail")
+        self.assertFalse(by["mdp"]["outline"])
+        self.assertEqual(by["returns"]["premises"], ["mdp", "transforms"])  # cross-section premise
+        self.assertEqual(by["sneaky"]["section"], "rl")
+        self.assertIn("rotations", by)                                   # other sections untouched
+        self.assertIsNone(a["job"])
+        v = self._a.load_view(a["id"])
+        self.assertEqual({c["id"]: c["depth"] for c in v["concepts"]}["returns"], 1)  # depth within rl
+
+    def test_probe_follow_up_rounds_append(self):
+        a = self._probed()
+        a = self._a.apply_probe(a["id"], {"items": self.PROBE["items"][:2]}, append=True)
+        self.assertEqual([p["round"] for p in a["probe"]], [1, 1, 1, 2, 2])
+        self.assertIn("round 2", self._a.probe_report(a))
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.apply_probe(a["id"], {"items": []}, append=True)
+
+    def test_old_arc_files_upgrade_on_read(self):
+        a = self._probed()
+        raw = json.loads(self._a._path(a["id"]).read_text(encoding="utf-8"))
+        for k in ("sections", "practice_runs", "xp"):
+            raw.pop(k, None)
+        raw["concepts"] = [{"id": "x", "title": "X", "claim": "X", "premises": [], "known": False,
+                            "minutes": 10, "quest": ""}]
+        self._a._path(a["id"]).write_text(json.dumps(raw), encoding="utf-8")
+        v = self._a.load_view(a["id"])
+        self.assertEqual(v["concepts"][0]["kind"], "learn")
+        self.assertEqual(v["practice_runs"], [])
+        c = v["concepts"][0]
+        self.assertEqual((c["capstone"], c["rubric"], c["project"], c["level"], c["reached"]),
+                         (False, [], None, "apply", ""))
+
+    def test_strength_comes_from_stage_recall_reviews_and_practice(self):
+        a = self._big()
+        aid = a["id"]
+        _, picked = self._a.start_next(aid)
+        stages = [{"quest": f"Learn {c['title']}", "kind": "learn", "concept": c["id"],
+                   "checkpoints": ["work it"], "recall": [{"q": "q?", "a": "a"}]} for c in picked]
+        qid = self._finish(aid, picked, stages)
+        q = self._q.load_quest(qid)
+        for i, s in enumerate(q["stages"]):
+            k = s["recall"][0]["id"]
+            self._q.act(qid, "recall_attempt", stage=i, recall=k, text="try")
+            self._q.act(qid, "recall_grade", stage=i, recall=k, grade="got" if i == 0 else "missed")
+        v = {c["id"]: c for c in self._a.load_view(aid)["concepts"]}
+        self.assertEqual(v["rotations"]["strength"], 100)
+        self.assertEqual(v["transforms"]["strength"], 0)
+        self.assertFalse(v["transforms"]["weak"])                        # one grade isn't a pattern
+        self.assertIn("strength 0%", self._a.concept_lines(self._a.load_arc(aid)))
+
+    def _practice_ready(self):
+        a = self._big()
+        aid = a["id"]
+        _, picked = self._a.start_next(aid)
+        self._finish(aid, picked)
+        return aid
+
+    PROBLEMS = {"problems": [
+        {"concepts": ["rotations"], "q": "Rotate (1,0) by 90°.", "solution": "(0,1)",
+         "points": ["uses R(90)"], "hints": ["Which matrix?", "Columns are images of axes."]},
+        {"concepts": ["transforms", "rotations"], "q": "Compose two poses.", "solution": "T1·T2"},
+        {"concepts": ["ghost"], "q": "Dropped: no real target", "solution": "x"},
+        {"concepts": ["stray"], "q": "Dropped: no solution"},
+    ]}
+
+    def test_practice_becomes_due_the_day_after_and_is_interleaved(self):
+        import datetime as dt
+        aid = self._practice_ready()
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.start_practice(aid)                                  # done today → due tomorrow
+        _, picked = self._a.start_practice(aid, ahead=True)
+        self.assertEqual({c["id"] for c in picked}, {"rotations", "transforms"})
+        self._a.clear_job(aid)
+        tomorrow = dt.date.today() + dt.timedelta(days=1)
+        with mock.patch.object(self._q, "_today", return_value=tomorrow):
+            self.assertEqual(self._a.load_view(aid)["practice_due"], 2)
+            _, picked = self._a.start_practice(aid)
+            self.assertEqual(len(picked), 2)
+
+    def test_practice_run_hides_solutions_and_moves_the_schedule(self):
+        import datetime as dt
+        aid = self._practice_ready()
+        _, picked = self._a.start_practice(aid, ahead=True)
+        a = self._a.apply_practice(aid, self.PROBLEMS, [c["id"] for c in picked])
+        self.assertIsNone(a["job"])
+        run = self._a.load_view(aid)["practice_runs"][-1]
+        self.assertEqual(len(run["problems"]), 2)                        # ghost / no-solution dropped
+        x0, x1 = run["problems"]
+        self.assertEqual((x0["solution"], x0["points"], x0["hints"], x0["hints_left"]), ("", [], [], 2))
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.start_practice(aid, ahead=True)                      # one open run at a time
+        out = self._a.act(aid, "practice_hint", run=run["id"], problem=x0["id"])
+        self.assertEqual(out["arc"]["practice_runs"][-1]["problems"][0]["hints"], ["Which matrix?"])
+        out = self._a.act(aid, "practice_answer", run=run["id"], problem=x0["id"], text="(0,1)",
+                          thinking="columns rotate", confidence=80)
+        self.assertEqual(out["award"]["xp"], self._a.XP_PRACTICE)
+        self.assertTrue(out["needs_grade"])
+        a = self._a.apply_grade(aid, run["id"], x0["id"], {"grade": "got", "feedback": "Right."})
+        rot = next(c for c in a["concepts"] if c["id"] == "rotations")
+        self.assertEqual(rot["practice"]["step"], 1)
+        self.assertEqual(rot["practice"]["due"], (dt.date.today() + dt.timedelta(days=1)).isoformat())
+        # The user's correction replaces the agent's grade rather than stacking.
+        self._a.act(aid, "practice_grade", run=run["id"], problem=x0["id"], grade="partly")
+        rot = next(c for c in self._a.load_arc(aid)["concepts"] if c["id"] == "rotations")
+        self.assertEqual((rot["practice"]["step"], len(rot["practice"]["history"])), (0, 1))
+        shown = self._a.load_view(aid)["practice_runs"][-1]["problems"][0]
+        self.assertEqual(shown["solution"], "(0,1)")                     # graded → visible
+        out = self._a.act(aid, "practice_answer", run=run["id"], problem=x1["id"], blank=True)
+        self.assertNotIn("award", out)                                   # stuck pays nothing
+        self.assertFalse(out["needs_grade"])
+        a = self._a.load_view(aid)
+        self.assertEqual(a["practice_runs"][-1]["status"], "done")
+        self.assertEqual(a["xp"], self._a.XP_PRACTICE)
+
+    def test_practice_sources_must_come_from_research_and_wait_for_the_grade(self):
+        aid = self._practice_ready()
+        _, picked = self._a.start_practice(aid, ahead=True)
+        data = {"problems": [{"concepts": ["rotations"], "q": "Rotate (0,1).", "solution": "(-1,0)",
+                              "sources": [{"title": "MIT 18.06 PS3", "url": "https://ocw.mit.edu/18-06/ps3/"},
+                                          {"title": "Dupe", "url": "http://www.ocw.mit.edu/18-06/ps3"},
+                                          {"title": "Invented", "url": "https://made.up/course"},
+                                          {"title": "Not a URL", "url": "ocw.mit.edu"}]}]}
+        seen = self._a.seen_urls(['{"query": "rotation matrix problem set"}',
+                                  "1. MIT 18.06\n   https://ocw.mit.edu/18-06/ps3\n   snippet"])
+        self._a.apply_practice(aid, data, [c["id"] for c in picked], seen=seen)
+        raw = self._a.load_arc(aid)["practice_runs"][-1]["problems"][0]
+        self.assertEqual(raw["sources"], [{"url": "https://ocw.mit.edu/18-06/ps3/", "title": "MIT 18.06 PS3"}])
+        run = self._a.load_view(aid)["practice_runs"][-1]
+        self.assertEqual(run["problems"][0]["sources"], [])               # could give the answer away
+        x = run["problems"][0]
+        self._a.act(aid, "practice_answer", run=run["id"], problem=x["id"], text="(-1,0)")
+        self._a.apply_grade(aid, run["id"], x["id"], {"grade": "got", "feedback": "Right."})
+        shown = self._a.load_view(aid)["practice_runs"][-1]["problems"][0]
+        self.assertEqual(shown["sources"][0]["title"], "MIT 18.06 PS3")
+        # No research → no sources, whatever the model claims.
+        aid2 = self._practice_ready()
+        _, picked = self._a.start_practice(aid2, ahead=True)
+        self._a.apply_practice(aid2, data, [c["id"] for c in picked])
+        self.assertEqual(self._a.load_arc(aid2)["practice_runs"][-1]["problems"][0]["sources"], [])
+
+    def test_practice_worker_researches_with_web_tools_only(self):
+        aid = self._practice_ready()
+        _, picked = self._a.start_practice(aid, ahead=True)
+        reply = json.dumps({"problems": [{"concepts": ["rotations"], "q": "Rotate (0,1).", "solution": "(-1,0)",
+                                          "sources": [{"title": "PS3", "url": "https://ocw.mit.edu/ps3"}]}]})
+        steps = [
+            {"text": "", "tool_calls": [{"id": "t1", "name": "fetch_url", "input": {"url": "https://ocw.mit.edu/ps3"}},
+                                        {"id": "t2", "name": "write_note", "input": {"path": "x.md"}}]},
+            {"text": reply, "tool_calls": []},
+        ]
+        fetch = mock.Mock(return_value="Source: https://ocw.mit.edu/ps3\n\nProblem 1 ...")
+        write = mock.Mock()
+        with mock.patch.object(dashboard_app.router, "chat_tools", side_effect=steps) as ct, \
+             mock.patch.object(dashboard_app.router, "chat") as chat, \
+             mock.patch.dict(dashboard_app.agent.TOOL_FNS, {"fetch_url": fetch, "write_note": write}):
+            dashboard_app._arc_practice_worker(aid, picked, "smart", None)
+        self.assertEqual([t["name"] for t in ct.call_args.args[1]], ["web_search", "fetch_url"])
+        fetch.assert_called_once_with(url="https://ocw.mit.edu/ps3")
+        write.assert_not_called()                                         # not a research tool
+        chat.assert_not_called()                                          # the research reply was the JSON
+        a = self._a.load_arc(aid)
+        self.assertIsNone(a["job"])
+        self.assertEqual(a["practice_runs"][-1]["problems"][0]["sources"][0]["url"], "https://ocw.mit.edu/ps3")
+
+    def test_practice_worker_researches_on_the_claude_tier(self):
+        aid = self._practice_ready()
+        _, picked = self._a.start_practice(aid, ahead=True)
+        reply = json.dumps({"problems": [{"concepts": ["rotations"], "q": "Rotate (0,1).", "solution": "(-1,0)",
+                                          "sources": [{"title": "PS3", "url": "https://ocw.mit.edu/ps3"},
+                                                      {"title": "Never opened", "url": "https://web.stanford.edu/x"}]}]})
+        events = [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "w1", "name": "WebFetch", "input": {"url": "https://ocw.mit.edu/ps3"}}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "w1", "content": "Problem 1 ..."}]}},
+            {"type": "result", "result": reply},
+        ]
+        with mock.patch.object(dashboard_app.router, "claude_code_chat_stream",
+                               return_value=iter(events)) as stream, \
+             mock.patch.object(dashboard_app.router, "chat") as chat:
+            dashboard_app._arc_practice_worker(aid, picked, "claude", None)
+        self.assertTrue(stream.call_args.kwargs["research"])
+        chat.assert_not_called()
+        x = self._a.load_arc(aid)["practice_runs"][-1]["problems"][0]
+        self.assertEqual([s["url"] for s in x["sources"]], ["https://ocw.mit.edu/ps3"])
+
+    def test_practice_worker_falls_back_when_tools_fail(self):
+        aid = self._practice_ready()
+        _, picked = self._a.start_practice(aid, ahead=True)
+        reply = json.dumps({"problems": [{"concepts": ["rotations"], "q": "Rotate (0,1).", "solution": "(-1,0)",
+                                          "sources": [{"title": "PS3", "url": "https://ocw.mit.edu/ps3"}]}]})
+        with mock.patch.object(dashboard_app.router, "chat_tools",
+                               side_effect=dashboard_app.router.RouterError("no tool calls", 502)), \
+             mock.patch.object(dashboard_app.router, "chat", return_value={"reply": reply}) as chat:
+            dashboard_app._arc_practice_worker(aid, picked, "fast", None)
+        chat.assert_called_once()
+        x = self._a.load_arc(aid)["practice_runs"][-1]["problems"][0]
+        self.assertEqual(x["sources"], [])                                # unresearched claim dropped
+
+    def test_practice_gap_extends_past_the_review_ladder(self):
+        import datetime as dt
+        today = dt.date(2026, 11, 2)
+        self.assertEqual([self._a.practice_gap(s, "", today) for s in range(6)], [1, 3, 7, 14, 28, 56])
+        self.assertEqual(self._a.practice_gap(7, "", today), 60)
+        self.assertEqual(self._a.practice_gap(5, "2026-12-02", today), 4)   # capped by the arc's date
+
+    def test_practice_ladder_climbs_on_got_and_drops_after_a_miss(self):
+        L = self._a._ladder
+        self.assertEqual(L([]), 0)
+        self.assertEqual(L([{"grade": "got"}]), 1)                       # old entries count as apply
+        self.assertEqual(L([{"grade": "got", "level": "analyze"}, {"grade": "got", "level": "evaluate"}]), 3)
+        self.assertEqual(L([{"grade": "got", "level": "create"}]), 3)    # capped at the top
+        self.assertEqual(L([{"grade": "got", "level": "evaluate"}, {"grade": "missed", "level": "create"}]), 2)
+        self.assertEqual(L([{"grade": "partly", "level": "analyze"}]), 1)
+        aid = self._practice_ready()
+        _, picked = self._a.start_practice(aid, ahead=True)
+        brief = self._a.practice_brief(self._a.load_arc(aid), picked)
+        self.assertIn("write it at level: apply", brief)
+        self.assertIn("could be confused with", brief)                   # transforms ↔ rotations' neighbours
+        a = self._a.apply_practice(aid, {"problems": [
+            {"concepts": ["rotations"], "q": "Rotate (1,0).", "solution": "(0,1)"},      # no level → the rung
+            {"concepts": ["transforms"], "level": "Evaluate", "type": "critique",
+             "q": "Find the error.", "solution": "order of product"},
+            {"concepts": ["transforms"], "level": "evaluate", "type": "pose", "q": "Bad type.", "solution": "x"}]},
+            [c["id"] for c in picked])
+        x0, x1, x2 = a["practice_runs"][-1]["problems"]
+        self.assertEqual((x0["level"], x0["type"]), ("apply", ""))
+        self.assertEqual((x1["level"], x1["type"]), ("evaluate", "critique"))
+        self.assertEqual(x2["type"], "")                                 # pose isn't an evaluate type
+        rid = a["practice_runs"][-1]["id"]
+        self._a.act(aid, "practice_answer", run=rid, problem=x0["id"], text="(0,1)")
+        self._a.apply_grade(aid, rid, x0["id"], {"grade": "got"})
+        v = {c["id"]: c for c in self._a.load_view(aid)["concepts"]}
+        self.assertEqual((v["rotations"]["level"], v["rotations"]["reached"]), ("analyze", "apply"))
+        self.assertEqual(self._a.load_view(aid)["practice_runs"][-1]["problems"][1]["level"], "evaluate")
+        self._a.act(aid, "practice_answer", run=rid, problem=x1["id"], text="looks fine")
+        self._a.apply_grade(aid, rid, x1["id"], {"grade": "missed"})
+        v = {c["id"]: c for c in self._a.load_view(aid)["concepts"]}
+        self.assertEqual(v["transforms"]["level"], "analyze")            # missed evaluate → one below
+
+    CAP_PLAN = {"sections": [{"id": "s1", "title": "One"}], "concepts": [
+        {"id": "a", "title": "A"}, {"id": "b", "title": "B", "premises": ["a"], "rubric": ["ignored on learn"],
+                                     "capstone": True},
+        {"id": "p1", "kind": "do", "title": "P1", "premises": ["b"], "capstone": True,
+         "rubric": ["- tests pass", "error < 1e-6", "tests pass", "", "plot shows it", "five", "six"]},
+        {"id": "p2", "kind": "do", "title": "P2", "premises": ["p1"], "capstone": True},
+    ]}
+
+    def test_plan_keeps_one_capstone_per_section_and_rubrics_on_projects(self):
+        a = self._probed()
+        by = {c["id"]: c for c in self._a.apply_plan(a["id"], self.CAP_PLAN)["concepts"]}
+        self.assertEqual((by["b"]["capstone"], by["b"]["rubric"]), (False, []))
+        self.assertTrue(by["p1"]["capstone"])
+        self.assertFalse(by["p2"]["capstone"])                           # one per section
+        self.assertEqual(by["p1"]["rubric"], ["tests pass", "error < 1e-6", "plot shows it", "five", "six"])
+        out = self._a.act(a["id"], "edit", concept="p2", capstone=True, rubric="works\nis fast")
+        by = {c["id"]: c for c in out["arc"]["concepts"]}
+        self.assertEqual((by["p1"]["capstone"], by["p2"]["capstone"], by["p2"]["rubric"]),
+                         (False, True, ["works", "is fast"]))
+        self.assertIn("capstone", self._a.concept_lines(self._a.load_arc(a["id"])))
+
+    def _project_done(self):
+        """An accepted arc whose project (fk-project) has a completed quest."""
+        a = self._big()
+        aid = a["id"]
+        self._a.act(aid, "edit", concept="fk-project", rubric=["reach plot drawn", "FK matches by-hand case"],
+                    capstone=True)
+        _, picked = self._a.start_next(aid)
+        self._finish(aid, picked)                                        # rotations + transforms
+        _, picked = self._a.start_next(aid)
+        self.assertEqual([c["id"] for c in picked], ["fk-project"])
+        brief = self._a.quest_brief(self._a.load_arc(aid), picked)
+        self.assertIn("CAPSTONE", brief)
+        self.assertIn("FK matches by-hand case", brief)
+        self._a.clear_job(aid)
+        self._finish(aid, picked, [{"quest": "Plot it", "kind": "do", "concept": "fk-project",
+                                    "checkpoints": ["plot"]}])
+        return aid
+
+    def test_project_review_counts_toward_strength_once_marked(self):
+        aid = self._big()["id"]
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.act(aid, "project_submit", concept="fk-project", evidence="I built it all.", marks=["met"])
+        aid = self._project_done()
+        with self.assertRaises(self._q.QuestStoreError):                 # every criterion needs a mark
+            self._a.act(aid, "project_submit", concept="fk-project", evidence="Plot of reach.", marks=["met"])
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.act(aid, "project_submit", concept="rotations", evidence="not a project", marks=[])
+        out = self._a.act(aid, "project_submit", concept="fk-project", evidence="Plotted the reach annulus.",
+                          marks=["met", "partly"], reflection="Would vectorize.")
+        self.assertEqual(out["award"]["xp"], self._a.XP_PROJECT)
+        c = next(x for x in out["arc"]["concepts"] if x["id"] == "fk-project")
+        self.assertEqual((c["project"]["self_grade"], c["project"]["grade"], c["strength"]), ("partly", "", None))
+        self.assertIn("learner says: partly", self._a.project_brief(self._a.load_arc(aid), c))
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.apply_project(aid, "fk-project", {"feedback": "no rows"})
+        a = self._a.apply_project(aid, "fk-project", {"criteria": [{"mark": "met", "note": "plot named"},
+                                                                    {"mark": "bogus"}], "feedback": "Add a test."})
+        c = next(x for x in self._a.view(a)["concepts"] if x["id"] == "fk-project")
+        self.assertEqual([r["mark"] for r in c["project"]["criteria"]], ["met", "not"])
+        self.assertEqual((c["project"]["grade"], c["strength"]), ("partly", 50))   # derived from the marks
+        self.assertEqual(c["reached"], "")
+        self._a.act(aid, "project_grade", concept="fk-project", grade="got")
+        c = next(x for x in self._a.load_view(aid)["concepts"] if x["id"] == "fk-project")
+        self.assertEqual((c["strength"], c["reached"]), (100, "create"))
+        out = self._a.act(aid, "project_submit", concept="fk-project", evidence="Revised: added a test.",
+                          marks=["met", "met"])
+        self.assertNotIn("award", out)                                   # a revision pays nothing more
+        self.assertEqual(next(x for x in out["arc"]["concepts"] if x["id"] == "fk-project")["project"]["revision"], 2)
+
+    def test_project_routes_review_and_retry(self):
+        aid = self._project_done()
+        verdict = {"criteria": [{"mark": "met", "note": "ok"}, {"mark": "met", "note": "ok"}], "feedback": "Solid."}
+        with mock.patch.object(dashboard_app.router, "chat", return_value={"reply": json.dumps(verdict)}) as chat, \
+             mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
+            r = self.client.post(f"/api/arcs/{aid}/act", json={
+                "action": "project_submit", "concept": "fk-project", "evidence": "Reach plot matches.",
+                "marks": ["met", "partly"]})
+            self.assertEqual(r.get_json()["arc"]["job"]["kind"], "review")
+            again = self.client.post(f"/api/arcs/{aid}/act", json={
+                "action": "project_submit", "concept": "fk-project", "evidence": "Reach plot matches.",
+                "marks": ["met", "met"]})
+            self.assertEqual(again.status_code, 409)                     # review in progress
+            kw = fake_thread.call_args_list[0].kwargs
+            kw["target"](*kw["args"])
+        self.assertEqual(chat.call_args.kwargs["system"], dashboard_app.ARC_PROJECT_SYSTEM)
+        self.assertIn("Reach plot matches.", chat.call_args.args[0][0]["content"])
+        c = next(x for x in self.client.get(f"/api/arcs/{aid}").get_json()["concepts"] if x["id"] == "fk-project")
+        self.assertEqual((c["project"]["grade"], c["project"]["graded_by"]), ("got", "agent"))
+        self.assertIsNone(self._a.load_arc(aid)["job"])
+        with mock.patch.object(dashboard_app.router, "chat", return_value={"reply": "nope"}):
+            dashboard_app._arc_project_worker(aid, "fk-project", "smart", None)
+        self.assertEqual(self._a.load_arc(aid)["job"]["kind"], "review")  # failure lands on the arc
+        with mock.patch.object(dashboard_app.threading, "Thread"):
+            r = self.client.post(f"/api/arcs/{aid}/act", json={"action": "project_regrade", "concept": "fk-project"})
+        self.assertEqual(r.status_code, 200)
+        r = self.client.post(f"/api/arcs/{aid}/act", json={"action": "project_regrade", "concept": "rotations"})
+        self.assertEqual(r.status_code, 409)
+
+    def test_practice_routes_write_grade_and_regrade(self):
+        aid = self._practice_ready()
+        with mock.patch.object(dashboard_app.router, "chat",
+                               return_value={"reply": json.dumps(self.PROBLEMS)}) as chat, \
+             mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
+            r = self.client.post(f"/api/arcs/{aid}/act", json={"action": "practice", "ahead": True})
+            self.assertEqual(r.get_json()["arc"]["job"]["kind"], "practice")
+            kw = fake_thread.call_args.kwargs
+            kw["target"](*kw["args"])
+        self.assertIn("Concepts due for practice", chat.call_args.args[0][0]["content"])
+        run = self.client.get(f"/api/arcs/{aid}").get_json()["practice_runs"][-1]
+        x = run["problems"][0]
+        with mock.patch.object(dashboard_app.router, "chat",
+                               return_value={"reply": '{"grade": "partly", "feedback": "Sign error."}'}) as chat, \
+             mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
+            r = self.client.post(f"/api/arcs/{aid}/act", json={
+                "action": "practice_answer", "run": run["id"], "problem": x["id"],
+                "text": "(0,-1)", "thinking": "rotate clockwise?"})
+            self.assertEqual(r.get_json()["arc"]["job"]["kind"], "grade")
+            again = self.client.post(f"/api/arcs/{aid}/act", json={
+                "action": "practice_answer", "run": run["id"], "problem": run["problems"][1]["id"], "text": "x"})
+            self.assertEqual(again.status_code, 409)                     # grading in progress
+            kw = fake_thread.call_args_list[0].kwargs
+            kw["target"](*kw["args"])
+        prompt = chat.call_args.args[0][0]["content"]
+        self.assertIn("rotate clockwise?", prompt)
+        self.assertIn("Reference solution", prompt)
+        shown = self.client.get(f"/api/arcs/{aid}").get_json()["practice_runs"][-1]["problems"][0]
+        self.assertEqual((shown["grade"], shown["feedback"], shown["graded_by"]), ("partly", "Sign error.", "agent"))
+        # A failed grade leaves an error the page can retry from.
+        with mock.patch.object(dashboard_app.router, "chat", return_value={"reply": "nope"}):
+            dashboard_app._arc_grade_worker(aid, run["id"], x["id"], "smart", None)
+        self.assertEqual(self._a.load_arc(aid)["job"]["kind"], "grade")
+        with mock.patch.object(dashboard_app.threading, "Thread"):
+            r = self.client.post(f"/api/arcs/{aid}/act", json={"action": "regrade", "run": run["id"], "problem": x["id"]})
+        self.assertEqual(r.status_code, 200)
+        totals = self.client.get("/api/quests").get_json()["totals"]
+        self.assertEqual(totals["xp"], self._a.XP_PRACTICE)              # arc XP counts on the HUD
+
+    def test_deepen_and_section_plan_routes(self):
+        a = self._probed()
+        aid = a["id"]
+        self.assertEqual(self.client.post(f"/api/arcs/{aid}/act", json={"action": "deepen"}).status_code, 409)
+        self._a.act(aid, "answer", probe=a["probe"][0]["id"], choice=1, thinking="guessing")
+        with mock.patch.object(dashboard_app.router, "chat",
+                               return_value={"reply": json.dumps({"items": self.PROBE["items"][:2]})}) as chat, \
+             mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
+            self.client.post(f"/api/arcs/{aid}/act", json={"action": "deepen"})
+            kw = fake_thread.call_args.kwargs
+            kw["target"](*kw["args"])
+        self.assertIn("guessing", chat.call_args.args[0][0]["content"])
+        self.assertEqual(len(self._a.load_arc(aid)["probe"]), 5)
+        self._a.apply_plan(aid, self.BIG_PLAN)
+        self._a.act(aid, "accept")
+        self.assertEqual(self.client.post(f"/api/arcs/{aid}/act",
+                                          json={"action": "plan", "section": "zzz"}).status_code, 404)
+        detail = {"concepts": [{"id": "mdp", "title": "MDPs"}, {"id": "bellman", "title": "Bellman", "premises": ["mdp"]}]}
+        with mock.patch.object(dashboard_app.router, "chat", return_value={"reply": json.dumps(detail)}) as chat, \
+             mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
+            self.client.post(f"/api/arcs/{aid}/act", json={"action": "plan", "section": "rl"})
+            kw = fake_thread.call_args.kwargs
+            kw["target"](*kw["args"])
+        self.assertIn("Plan this section in detail: rl", chat.call_args.args[0][0]["content"])
+        self.assertIs(chat.call_args.kwargs["system"], dashboard_app.ARC_SECTION_SYSTEM)
+        ids = {c["id"] for c in self._a.load_arc(aid)["concepts"]}
+        self.assertTrue({"bellman", "rotations"} <= ids and "ppo" not in ids)
+
+    def test_linked_vault_notes_ground_prompts_and_pin_to_quests(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as vault:
+            note = Path(vault) / "projects" / "robots" / "report.md"
+            note.parent.mkdir(parents=True)
+            note.write_text("# Report\nVLAs use an action expert.", encoding="utf-8")
+            with mock.patch.object(dashboard_app, "VAULT_ROOT", Path(vault)):
+                a = self._a.create_arc("Learn robots. Background: [[projects/robots/report]] and [[report|alias]] "
+                                       "and [[missing-note]]")
+                self.assertEqual(dashboard_app._arc_linked_notes(a), ["projects/robots/report.md"])
+                with mock.patch.object(dashboard_app.router, "chat",
+                                       return_value={"reply": json.dumps(self.PROBE)}) as chat:
+                    dashboard_app._arc_probe_worker(a["id"], "smart", None)
+                self.assertIn("VLAs use an action expert", chat.call_args.args[0][0]["content"])
+                self._a.apply_plan(a["id"], self.PLAN)
+                self._a.act(a["id"], "accept")
+                a2, picked = self._a.start_next(a["id"])
+                with mock.patch.object(dashboard_app, "quest_forge_start"):
+                    dashboard_app._arc_quest_worker(a["id"], a2, picked, "smart", None)
+                qid = self._a.load_view(a["id"])["current_quest"]
+                res = self._q.load_quest(qid)["resources"]
+                self.assertEqual([(r["kind"], r["path"]) for r in res], [("vault", "projects/robots/report.md")])
+
+    def test_explain_needs_the_prediction_and_the_guide_sees_the_arc(self):
+        a = self._planned()
+        self._a.act(a["id"], "accept")
+        a, picked = self._a.start_next(a["id"])
+        q = self._q.create_quest("brief", arc=a["id"], concepts=[c["id"] for c in picked])
+        self._q.apply_plan(q["id"], {"stages": [
+            {"quest": "Dot products", "kind": "learn", "concept": "dot-sim", "predict": "Guess?",
+             "checkpoints": ["a"], "recall": [{"q": "q", "a": "a"}]}]})
+        self._a.link_quest(a["id"], q["id"], [c["id"] for c in picked])
+        r = self.client.post(f"/api/quests/{q['id']}/chat", json={"message": "teach me", "mode": "explain"})
+        self.assertEqual(r.status_code, 409)
+        self._q.act(q["id"], "start", stage=0, text="bigger when aligned")
+        system = dashboard_app._quest_chat_system(self._q.load_quest(q["id"]), "explain")
+        self.assertIn("EXPLAIN MODE", system)
+        self.assertIn("Active stage teaches concept dot-sim: Dot product as similarity", system)
+        self.assertIn("It builds on: Matrix multiply (known)", system)
+        self.assertIn("bigger when aligned", system)
+        with mock.patch.object(dashboard_app.threading, "Thread"):
+            r = self.client.post(f"/api/quests/{q['id']}/chat", json={"message": "teach me", "mode": "explain"})
+        self.assertEqual(r.status_code, 200)
+
+    def test_arc_files_move_the_live_sync_fingerprint(self):
+        before = self._q.revision()
+        self._a.create_arc("x")
+        self.assertNotEqual(before, self._q.revision())
+        self.assertEqual(self._q.list_quests()["quests"], [])     # arcs aren't quests
+
+
+class TexJsonTests(unittest.TestCase):
+    """Quest/arc workers write LaTeX inside JSON; unescaped backslashes must
+    neither fail the parse nor decode to control characters."""
+
+    def parse(self, raw):
+        return dashboard_app._quest_json(raw)
+
+    def test_unescaped_tex_survives(self):
+        raw = r'{"q": "Find $\frac{d}{dx}\theta$ with $\beta_1$, $\alpha \to \infty$, $\right)$, $\nabla f$, $\{x\}$"}'
+        self.assertEqual(self.parse(raw)["q"],
+                         r"Find $\frac{d}{dx}\theta$ with $\beta_1$, $\alpha \to \infty$, $\right)$, $\nabla f$, $\{x\}$")
+
+    def test_matrix_rows_and_correct_escapes(self):
+        unescaped = r'{"q": "$\begin{pmatrix}1 & 2 \\ 3 & 4\end{pmatrix}$"}'
+        escaped = r'{"q": "$\\begin{pmatrix}1 & 2 \\\\ 3 & 4\\end{pmatrix}$"}'
+        want = r"$\begin{pmatrix}1 & 2 \\ 3 & 4\end{pmatrix}$"
+        self.assertEqual(self.parse(escaped)["q"], want)          # correct JSON untouched
+        # Unescaped, "\\ " is a valid JSON escape for one backslash, so the row
+        # break arrives as a single "\" (texToHtml in index.html restores it
+        # inside \begin…\end); \begin and \end themselves survive the parse.
+        self.assertEqual(self.parse(unescaped)["q"], r"$\begin{pmatrix}1 & 2 \ 3 & 4\end{pmatrix}$")
+
+    def test_real_json_escapes_kept(self):
+        got = self.parse('{"a": "line one\\nThen \\"quoted\\" \\u00e9 \\ttab", "b": "C:\\\\path"}')
+        self.assertEqual(got["a"], 'line one\nThen "quoted" \u00e9 \ttab')
+        self.assertEqual(got["b"], "C:\\path")
+
+    def test_guide_fence_uses_same_repair(self):
+        name = "quest"
+        reply = f"Try this.\n```{name}\n" + r'{"add_recall": [{"q": "What is $\lambda$ if $Av = \lambda v$?"}]}' + "\n```"
+        _, data = dashboard_app._quest_split_fence(reply, name)
+        self.assertEqual(data["add_recall"][0]["q"], r"What is $\lambda$ if $Av = \lambda v$?")
+
+    def test_workers_are_told_to_use_latex(self):
+        for system in (dashboard_app.QUEST_FORGE_SYSTEM, dashboard_app.QUEST_GUIDE_SYSTEM,
+                       dashboard_app.ARC_PROBE_SYSTEM, dashboard_app.ARC_PRACTICE_SYSTEM,
+                       dashboard_app.ARC_GRADE_SYSTEM):
+            self.assertIn("Math notation", system)
 
 
 if __name__ == "__main__":

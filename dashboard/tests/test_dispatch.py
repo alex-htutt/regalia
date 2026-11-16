@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import io
 import sys
 import tempfile
@@ -200,6 +202,48 @@ class ReviewGateTests(unittest.TestCase):
         target.write_text("user edit", encoding="utf-8")
         with self.assertRaisesRegex(dispatch_workspace.WorkspaceError, "changed after dispatch"):
             dispatch_workspace.apply_artifact(artifact)
+
+    def _git_repo(self, name):
+        repo = Path(self.tmp.name) / name
+        repo.mkdir()
+        run = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
+        run("init", "-q")
+        run("config", "user.email", "t@example.com")
+        run("config", "user.name", "t")
+        return repo, run
+
+    def test_git_worker_handles_scope_unignored_only_in_working_tree(self):
+        # HEAD's .gitignore ignores the scope; the uncommitted one tracks it.
+        repo, run = self._git_repo("repo-ignored")
+        (repo / ".gitignore").write_text("game/\n", encoding="utf-8")
+        run("add", ".gitignore")
+        run("commit", "-q", "-m", "init")
+        (repo / ".gitignore").write_text("game/big/\n", encoding="utf-8")
+        (repo / "game" / "big").mkdir(parents=True)
+        (repo / "game" / "note.md").write_text("before", encoding="utf-8")
+        (repo / "game" / "big" / "video.bin").write_text("skip", encoding="utf-8")
+
+        ws = dispatch_workspace.prepare_worker("d_" + "4" * 32, "writer", repo / "game")
+        self.assertEqual(ws.kind, "git")
+        self.assertFalse((ws.root / "big" / "video.bin").exists())
+        (ws.root / "note.md").write_text("after", encoding="utf-8")
+        (ws.root / "new.md").write_text("fresh", encoding="utf-8")
+        artifact = dispatch_workspace.collect_artifact(ws)
+        self.assertEqual(sorted(artifact["files"]), ["game/new.md", "game/note.md"])
+        dispatch_workspace.cleanup_dispatch("d_" + "4" * 32, repo)
+
+    def test_git_worker_retries_over_stale_worktree_registration(self):
+        repo, run = self._git_repo("repo-stale")
+        (repo / "note.md").write_text("x", encoding="utf-8")
+        run("add", "note.md")
+        run("commit", "-q", "-m", "init")
+        dispatch_id = "d_" + "5" * 32
+        dispatch_workspace.prepare_worker(dispatch_id, "writer", repo)
+        # A crashed attempt: folder deleted, registration left behind.
+        shutil.rmtree(dispatch_workspace.WORK_ROOT / dispatch_id / "writer")
+        ws = dispatch_workspace.prepare_worker(dispatch_id, "writer", repo)
+        self.assertTrue((ws.root / "note.md").is_file())
+        dispatch_workspace.cleanup_dispatch(dispatch_id, repo)
 
     def test_staged_attachment_is_removed_before_artifact_collection(self):
         source = Path(self.tmp.name) / "source-with-input"

@@ -36,6 +36,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
@@ -293,9 +294,26 @@ def _gmail_read(acct, token, msg_id: str) -> dict:
         "subject": h.get("subject", "(no subject)"),
         "date": h.get("date", ""),
         "message_id": h.get("message-id", ""),
+        "snippet": msg.get("snippet", ""),
         "body": body[: cfg.BODY_MAX_CHARS],
         "unread": "UNREAD" in (msg.get("labelIds") or []),
     }
+
+
+def _gmail_ids(token: str, query: str):
+    """Yield every message id matching `query`, following nextPageToken."""
+    page = ""
+    while True:
+        params = {"q": query, "maxResults": 500}
+        if page:
+            params["pageToken"] = page
+        listing = _api("GET", f"{cfg.GMAIL_API_BASE}/users/me/messages?"
+                       f"{urllib.parse.urlencode(params)}", token)
+        for stub in listing.get("messages", []):
+            yield stub["id"]
+        page = listing.get("nextPageToken", "")
+        if not page:
+            return
 
 
 def _gmail_unread(acct, token) -> int:
@@ -458,6 +476,47 @@ def read_message(account_id: str, msg_id: str) -> dict:
     return fn(acct, token, msg_id)
 
 
+# ── Bulk collection (mail dataset; never on page load) ───────────────────────
+# Full-mailbox paths for mail_dataset.py. Unlike fetch_inbox() these paginate and
+# are uncached; a token is fetched once per call in the calling thread, so the
+# reader threads never race each other refreshing (and rewriting) the token file.
+
+def list_message_ids(account_id: str, query: str) -> list[str]:
+    """Every message id matching `query` in one account — paginated, ids only."""
+    acct = _load_account(account_id)
+    if acct["provider"] != "gmail":
+        raise MailboxError("Full-mailbox listing is only implemented for Gmail so far.", 501)
+    return list(_gmail_ids(_token(acct), query))
+
+
+def _rate_limited(e: MailboxError) -> bool:
+    # Gmail throttles bursts with 429, 403 "User-rate limit exceeded", or 403
+    # "Quota exceeded for quota metric ..." (a rolling window; it clears).
+    msg = e.message.lower()
+    return "error 429" in msg or "rate limit" in msg or "quota exceeded" in msg
+
+
+def read_messages(account_id: str, ids: list[str], workers: int = 4) -> list:
+    """Full reads for many ids with one token. Results align with `ids`; a
+    per-message failure comes back in place as a MailboxError, never raised.
+    Rate-limited reads back off and retry before counting as failed."""
+    acct = _load_account(account_id)
+    token = _token(acct)
+    fn = _gmail_read if acct["provider"] == "gmail" else _graph_read
+
+    def one(msg_id):
+        for attempt in range(6):
+            try:
+                return fn(acct, token, msg_id)
+            except MailboxError as e:
+                if attempt == 5 or not _rate_limited(e):
+                    return e
+                time.sleep(2 ** attempt)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(one, ids))
+
+
 def create_draft(account_id: str, to: str = "", subject: str = "", body: str = "",
                  reply_to_msg_id: str = "") -> dict:
     """Create a DRAFT (never send). Reply if reply_to_msg_id is given."""
@@ -573,6 +632,9 @@ def important_messages() -> dict:
     unread, score, why}], errors}. available=False means no inbox is connected.
     Per-account failures degrade gracefully, mirroring accounts_overview().
     """
+    import mail_dataset  # lazy: mail_dataset imports this module
+    import mail_jev
+
     accounts = list_accounts()
     if not accounts:
         return {"available": False, "messages": [], "errors": []}
@@ -591,13 +653,34 @@ def important_messages() -> dict:
         except Exception as e:  # noqa: BLE001 — one bad inbox never sinks the panel
             errors.append(f"{a['id']}: {type(e).__name__}")
             continue
-        for m in data.get("messages", []):
+        msgs = data.get("messages", [])
+        # Labels already in the local dataset (no model call here): Jev's where it
+        # has one, else the local classifier's. A labeled message ranks by its
+        # importance tier; one labeled routine, or not labeled yet, falls back to
+        # the keyword heuristic — the labels only cover school mail that carries
+        # a deadline.
+        ids = [m.get("id", "") for m in msgs]
+        jev_labels = mail_dataset.labels_for(a["id"], ids, mail_jev.LABEL_SOURCE,
+                                             mail_jev.RUBRIC_VERSION)
+        labeled = {**mail_dataset.local_labels_for(a["id"], ids, mail_jev.RUBRIC_VERSION),
+                   **jev_labels}
+        for m in msgs:
             dt = _parse_msg_date(m.get("date", ""))
             if dt is not None and dt < cutoff:
                 continue
             score, why = _importance_score(m)
-            if score < cfg.IMPORTANT_MIN_SCORE:
-                continue
+            tier = 0
+            if m.get("id") in labeled:
+                tier, reason = mail_jev.importance(labeled[m["id"]])
+                if reason in mail_jev.HIDDEN_REASONS:
+                    continue
+                if tier:
+                    source = "jev" if m["id"] in jev_labels else "local"
+                    why = [f"{source}: {reason}"]
+            if not tier:
+                if score < cfg.IMPORTANT_MIN_SCORE:
+                    continue
+                tier = 1 if m.get("id") in labeled else 2
             rows.append({
                 "subject": m.get("subject", "(no subject)"),
                 "from": _display_name(m.get("from", "")),
@@ -606,11 +689,15 @@ def important_messages() -> dict:
                 "account_id": a["id"],
                 "unread": bool(m.get("unread")),
                 "score": score,
+                "tier": tier,
+                "importance": mail_jev.TIER_NAMES[tier],
                 "why": why[:3],
+                "_labeled": m.get("id") in labeled,
                 "_ts": dt.timestamp() if dt else 0.0,
             })
-    rows.sort(key=lambda r: (-r["score"], -r["_ts"]))
+    rows.sort(key=lambda r: (-r["tier"], not r["_labeled"], -r["score"], -r["_ts"]))
     for r in rows:
         r.pop("_ts", None)
+        r.pop("_labeled", None)
     return {"available": True, "messages": rows[: cfg.IMPORTANT_MAX_SHOWN],
             "errors": errors}
