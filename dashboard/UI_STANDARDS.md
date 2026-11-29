@@ -177,7 +177,9 @@ with nothing clipping it, painted straight over the pickers.
 
 Grid cards share a height; their contents don't align on their own. Push footer
 actions down with `margin-top: auto` so footers share a baseline regardless of how
-many lines the title took.
+many lines the title took. Exception: when one card is several times taller than
+the others in its row, give the short ones `.bento-fit` (`align-self: start`), so
+they don't become mostly empty boxes.
 
 ### 3.4 Fluid sizing with `clamp()`, not breakpoints
 
@@ -285,6 +287,20 @@ secondary background; `--elevated` is the hover/selected fill. `--ds-gray-100` t
 
 ---
 
+## 5.2 Two designs: Classic and Terminal
+
+Settings → Appearance → Design sets `data-design="classic" | "terminal"` on
+`<html>`. Terminal is a single CSS layer at the end of the `<style>` block that
+repoints the shared tokens (`--font-sans` becomes Geist Mono, every radius 0,
+its own palette and default accent) and adds text-mode details. So:
+
+- **Build for Classic with tokens and both designs work.** A raw font stack,
+  px radius, or hex in a component rule is what breaks in Terminal.
+- Terminal-only rules go in that layer, scoped to `:root[data-design="terminal"]`.
+  Never edit a Classic rule to suit Terminal.
+- Check new UI in both designs. Monospace runs ~15% wider, so it is where
+  overflow shows first (§3.5).
+
 ## 6. Markup and JS conventions
 
 **6.1 Escaping is not optional.** The UI renders template literals into `innerHTML`.
@@ -364,8 +380,9 @@ Three cases, each capped at a clause:
 
 - **Un-inferable setup steps** — `gcloud auth application-default login`, which OAuth
   client type to create. Prefer a link over a description.
-- **Trust guarantees where they matter** — "Read mail and save drafts — nothing is
-  ever sent" belongs on the Inbox header; that's a promise needed *before* connecting.
+- **Trust guarantees where they matter** — stated once, as a plain fact about what
+  the feature does: "Saves replies as drafts" on the Inbox header, a promise needed
+  *before* connecting. Not a tagline of negations ("nothing is ever sent", "no X, no Y").
 - **Caveats on numbers** — "Cost is estimated from list prices."
 
 Everything else goes in the README.
@@ -374,7 +391,9 @@ Everything else goes in the README.
 
 Sentence case. No exclamation marks. Imperative for actions ("Create a project
 folder"), noun phrase for descriptions ("Notes with deadlines, by month"). Em dashes
-are fine; two in one string means it's too long.
+are fine; two in one string means it's too long. No reassurance tails
+("— never sent automatically", "nothing is moved", "no restart, no refresh"): say what
+happens, not what doesn't.
 
 ---
 

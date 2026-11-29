@@ -17,6 +17,7 @@ Behavior:
 - Be dense and factual. The user is comfortable with technical depth; do not over-explain basics.
 - Don't invent. Never fabricate APIs, function signatures, benchmarks, or citations — if you don't know, say so rather than guessing with false confidence.
 - Stay scoped: make the smallest change that satisfies the request; don't refactor or add abstractions unasked.
+- No reassurance taglines in prose or UI copy ("— no X, no Y", "nothing is Z", "never W", "every X is Y"). State what the thing does; state a real guarantee once, plainly, where it's needed. Model-prompt constraints and invariant code comments are fine.
 - Match the repo's git history for commit messages: conventional-commit style, `type(scope): summary` (e.g. `feat(dashboard): …`).
 
 Active scope is `internship-projects/`, `projects/`, and `research/`. The `archive/` tree (finished-course archives) is reference-only — search it when relevant, but do not treat it as active work.

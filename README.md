@@ -5,15 +5,15 @@
 <h1 align="center">Regalia</h1>
 
 <p align="center"><b>A self-hosted, agentic workspace over an Obsidian vault.</b><br>
-Your notes are the database. Local + cloud models do the work. Everything runs on your machine.</p>
+Your notes are the database; local and cloud models do the work.</p>
 
 ---
 
-Regalia is a single-user cockpit for a Markdown knowledge vault. It reads YAML frontmatter straight off your notes — no importer, no sync, no separate database — and turns the vault into a live task dashboard, a grounded chat surface, and a set of agents that do real work inside it.
+Regalia is a single-user cockpit for a Markdown knowledge vault. It reads YAML frontmatter straight off your notes and turns the vault into a live task dashboard, a grounded chat surface, and a set of agents that do real work inside it.
 
 ## Features
 
-- **Overview dashboard** — every note with frontmatter becomes a task: stat cards (active / overdue / complete), filters by status · area · course, live search, deadline highlighting. Edits you make on disk show up on their own within seconds — no restart, no refresh.
+- **Overview dashboard** — every note with frontmatter becomes a task: stat cards (active / overdue / complete), filters by status · area · course, live search, deadline highlighting. Edits you make on disk show up within seconds.
 - **Calendar** — a month grid where each note is a bar running from its `date:` through its `deadline:`, so open work sits on today's column instead of only on the day it's due.
 - **Landing page** — an ASCII-dither WebGL hero with pinned scrollytelling that lands you in your recently-worked folders.
 - **Chat, grounded in your vault** — multi-conversation chat that can search, open, and quote your actual notes; an opt-in ✏️ Edit mode lets it write them.
@@ -21,9 +21,9 @@ Regalia is a single-user cockpit for a Markdown knowledge vault. It reads YAML f
 - **Settings & connections** — theme, accent, default tier, vault folder, model backends, Gmail/Outlook, and connected external workspaces from one view.
 - **Agents** — Daily Summarizer, Project Scaffolder, Research Agent, and Inbox Triage with streamed steps, task presets, per-run folder scope, and a live running-agents sidebar.
 - **External folders** — connect workspaces outside the vault without restructuring them; Regalia keeps context notes under `external/<name>/` while traversal-safe tools operate on the real folder.
-- **Inbox (drafts-only, by construction)** — connect Gmail and Outlook, read mail, and save drafts. There is deliberately **no send path anywhere in the codebase** — you review and send from your mail client.
+- **Inbox (drafts only)** — connect Gmail and Outlook, read mail, and save drafts. You review and send from your mail client.
 - **Daily briefing** — tech-news RSS, an important-mail panel, and an opportunities column that ranks openings by fit, how recently they were posted, and how much they're being talked about right now.
-- **Account usage panels** — local Claude Code and Codex token/limit metadata, including 14-day charts and per-model totals. Message content is never read.
+- **Account usage panels** — local Claude Code and Codex token/limit metadata, including 14-day charts and per-model totals.
 - **Desktop or browser** — `python app.py` for the browser, `python desktop.py` for a native window (pywebview).
 
 ## Install
@@ -61,18 +61,18 @@ Every model call goes through `dashboard/router.py`; adding a backend is one mor
 
 ## Configuration
 
-Open **Settings** in the app — everything is configurable from there: theme and accent, model backends (Ollama host + one-click model pull, Anthropic/OpenAI/Gemini keys and models, and account-CLI paths + connection checks), email OAuth clients (paste your Google `client_secret.json` straight into the UI), and inbox connections. Nothing is required for the core dashboard; tiers and the inbox light up as you configure them.
+Open **Settings** in the app to configure theme and accent, model backends (Ollama host + one-click model pull, Anthropic/OpenAI/Gemini keys and models, and account-CLI paths + connection checks), email OAuth clients (paste your Google `client_secret.json` straight into the UI), and inbox connections. The core dashboard works without any of it; tiers and the inbox turn on as you configure them.
 
 Prefer managing your own environment? Every knob also has an env var — see `.env.example` — and env vars win over Settings. Email OAuth tokens, chat transcripts, attachments, and the external-folder registry live in gitignored per-machine stores.
 
-Settings save to a local, gitignored store and apply to the next request — no restart, with one exception: the **vault folder** is read at launch, so changing it takes a restart. API keys have their own Save button (a bulk save can never blank a masked field), and leaving any field empty falls back to the env var or the built-in default.
+Settings save to a local, gitignored store and apply to the next request. The **vault folder** is read at launch, so changing it takes a restart. API keys have their own Save button so a bulk save can't blank a masked field, and leaving any field empty falls back to the env var or the built-in default.
 
-**External folders** let Regalia work in a directory outside the vault. It keeps its own notes about the connection under `external/<name>/` inside the vault, and can read and edit the connected folder's contents — but never writes vault scaffolding into the folder itself.
+**External folders** let Regalia work in a directory outside the vault. It keeps its own notes about the connection under `external/<name>/` inside the vault, and can read and edit the connected folder's contents without adding vault scaffolding to it.
 
 ## Privacy stance
 
-- Runs entirely on localhost; no telemetry, no cloud storage.
-- The Claude usage panel reads token *counts* only — never message content.
+- Runs on localhost with no telemetry or cloud storage.
+- The Claude usage panel reads token counts, not message content.
 - Email is read + draft only; the Microsoft Graph token is requested **without** `Mail.Send`, the Gmail send endpoint is never called, and no send function exists. Smoke tests assert all three.
 - Secrets stay out of the repo: OAuth client creds come from env, per-account tokens live in a gitignored store, and tests guard against tokens leaking into API responses.
 - External-folder paths stay in a gitignored per-machine registry; vault-side context notes contain the connection name, not the machine's absolute path.
@@ -85,7 +85,7 @@ The repo doubles as a working example of the vault conventions Regalia expects: 
 
 ```bash
 cd dashboard
-python -m unittest discover -s tests   # smoke suite — the trust floor; run before & after changes
+python -m unittest discover -s tests   # smoke suite; run before and after changes
 ```
 
 Architecture notes live in `dashboard/CLAUDE.md`, the dense project snapshot in `dashboard/_context_dashboard.md`, the roadmap in `dashboard/PRODUCT_VISION.md`, and the full version log in `dashboard/VERSION_HISTORY.md`.

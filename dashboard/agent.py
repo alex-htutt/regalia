@@ -701,6 +701,30 @@ def _tool_add_quest(assignment: str = "", title: str = "", due: str = "",
             "planned now and will appear there in a moment.")
 
 
+def _tool_study_next(**_) -> str:
+    """What to study next: the Quests → Today queue (study.py), read-only."""
+    import arcs
+    import config
+    import quests
+    import study
+    ql = quests.list_quests()
+    # Same prep setting as Today, so an unwritten item reads "waiting" (the
+    # user writes it) rather than "preparing" when prep is off.
+    q = study.queue(ql["quests"], ql["totals"], arcs.list_arcs(),
+                    autoprep=bool(config.get("study_autoprep")), today=quests._today().isoformat(),
+                    bridge=arcs.bridge_pair(ql["quests"]))
+    if not q["items"]:
+        return "Nothing is queued. The user can start a learning arc or a quest in the Quests tab."
+    lines = []
+    for i in q["items"][:8]:
+        mins = f", ~{i['minutes']} min" if i.get("minutes") else ""
+        state = "" if i["state"] == "ready" else f" [{i['state']}]"
+        lines.append(f"- {i['kind']}: {i['title']}{mins}{state}" + (f" — {i['detail']}" if i.get("detail") else ""))
+    head = f"Today's study queue (~{q['minutes']} min ready; open it in Quests → Today):"
+    up = [u["title"] for u in q.get("upcoming") or []][:3]
+    return "\n".join([head] + lines + ([f"Queued arcs next: {', '.join(up)}"] if up else []))
+
+
 TOOL_FNS = {
     "search_vault": _tool_search_vault,
     "read_note": _tool_read_note,
@@ -725,6 +749,7 @@ TOOL_FNS = {
     "add_todo": _tool_add_todo,
     "complete_todo": _tool_complete_todo,
     "add_quest": _tool_add_quest,
+    "study_next": _tool_study_next,
 }
 
 # Anthropic-style tool schemas. router.chat_tools translates these for Ollama.
@@ -956,6 +981,11 @@ TOOL_SCHEMAS = {
             },
             "required": ["assignment"],
         },
+    },
+    "study_next": {
+        "name": "study_next",
+        "description": "List what the user should study next, in order: due reviews and practice, open quests, and learning-arc steps, with minutes. Use when they ask what to work on, study, or learn next.",
+        "input_schema": {"type": "object", "properties": {}},
     },
     "complete_todo": {
         "name": "complete_todo",
@@ -1245,7 +1275,7 @@ def list_agents() -> list:
 # without the user first finding and toggling Edit mode.
 
 CHAT_TOOLS = ["search_vault", "read_note", "list_notes", "list_folder",
-              "list_todos", "add_todo", "complete_todo", "add_quest"]
+              "list_todos", "add_todo", "complete_todo", "add_quest", "study_next"]
 
 # Extra tools unlocked only when the caller passes allow_write=True (the chat
 # panel's "Edit mode" toggle). These mutate the vault, so they're never exposed

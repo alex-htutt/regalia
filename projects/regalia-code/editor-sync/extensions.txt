@@ -1,0 +1,21 @@
+# Regalia Code extensions exported from Windows on 2026-11-22. One id@version per line; install-mac.sh installs the ids (latest Mac build).
+anthropic.claude-code@2.1.327
+detachhead.basedpyright@1.40.2
+james-yu.latex-workshop@10.20.0
+kevinrose.vsc-python-indent@1.21.0
+llvm-vs-code-extensions.vscode-clangd@0.6.0
+mathematic.vscode-latex@2.2.4
+mechatroner.rainbow-csv@3.24.1
+ms-playwright.playwright@1.1.19
+ms-python.debugpy@2026.6.0
+ms-python.python@2026.4.0
+ms-python.vscode-python-envs@1.44.0
+ms-toolsai.jupyter@2025.9.1
+ms-toolsai.jupyter-keymap@1.1.2
+ms-toolsai.jupyter-renderers@1.3.0
+ms-toolsai.vscode-jupyter-cell-tags@0.1.9
+ms-toolsai.vscode-jupyter-slideshow@0.1.6
+ms-vscode.cmake-tools@1.25.10
+ms-vscode.cpptools-themes@2.0.0
+vadimcn.vscode-lldb@1.12.3
+yzhang.markdown-all-in-one@3.6.2

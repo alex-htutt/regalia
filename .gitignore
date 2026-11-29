@@ -38,6 +38,7 @@ Desktop.ini
 # --- Syncthing (per-machine sync markers, ignore rules, and file versions) ---
 .stfolder/
 .stignore
+.stglobalignore
 .stversions/
 
 # --- Logs ---
@@ -52,8 +53,18 @@ dashboard/.chats/
 # --- To-do list (personal task store; never committed) ---
 dashboard/.todos.json
 
+# --- Daily schedule (classes, meetings, cached calendar events; never committed) ---
+dashboard/.schedule.json
+
+# --- Quests (assignment quests, XP, guide chats, lecture files; never committed) ---
+dashboard/.quests/
+
 # Agent dispatch database + isolated/staged worker folders (personal, never committed)
 dashboard/.dispatches.sqlite3*
+# Mail classifier dataset: snapshots of received mail + labels (private)
+dashboard/.mail_dataset.sqlite3*
+# Mail classifier models + embedding cache (derived from private mail)
+dashboard/mail_classifier/artifacts/
 dashboard/.dispatch_work/
 
 # --- Email OAuth tokens + client secrets (per-account; never committed) ---
@@ -73,10 +84,20 @@ dashboard/tools/*.exe
 internship-projects/
 schoolwork/
 research/
-roblox_dev/
+# roblox_dev/ is tracked (owner, 2026-10-20: for safekeeping), except
+# third-party material: recorded Deepwoken footage (66-84 MB, near GitHub's
+# file limits) and friends' projects.
+roblox_dev/combat_test/animation_videos/
+roblox_dev/combat_test/past_projects_from_friends/
 my_evil_twin/
 resume/
 archive/courses/
+# Learning-arc notes (dashboard/arc_notes.py) hold personal recall answers, and
+# their folders are named after arcs. Every course folder is ignored except the
+# tracked dsa-python course.
+courses/*
+!courses/dsa-python/
+!courses/dsa-python.zip
 
 # --- Vendored third-party reading material (own license; fetch upstream instead) ---
 ideas/research-archive/RAG-pipelines/resources/ai-system-design-guide-main/
@@ -108,3 +129,6 @@ dashboard/Regalia-macos-arm64.zip
 /.claude/skills/
 /skills/course-setup/
 /templates/skills/
+
+# --- Downloaded LLM weights for local fine-tuning (multi-GB; fetch from Hugging Face) ---
+projects/qwen-finetune/models/

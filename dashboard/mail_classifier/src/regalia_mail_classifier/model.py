@@ -16,7 +16,8 @@ import torch
 from torch import nn
 
 from . import metrics
-from .dataset import ARTIFACTS, LABELS, load_labeled, load_messages, mail_dataset, mail_jev, text_of
+from .dataset import (ARTIFACTS, LABELS, OUTPUTS, load_labeled, load_messages, load_training,
+                      mail_dataset, mail_jev, text_of)
 
 DEFAULT_ENCODER = "BAAI/bge-base-en-v1.5"
 MAX_TOKENS = 512
@@ -61,10 +62,11 @@ def embed(encoder: str, ids: list[str], texts: list[str]) -> np.ndarray:
 # ── Head ─────────────────────────────────────────────────────────────────────
 
 class Head(nn.Module):
-    def __init__(self, dim: int, hidden: int = 512, dropout: float = 0.2):
+    def __init__(self, dim: int, outputs: int = len(OUTPUTS), hidden: int = 512,
+                 dropout: float = 0.2):
         super().__init__()
         self.net = nn.Sequential(nn.Linear(dim, hidden), nn.GELU(), nn.Dropout(dropout),
-                                 nn.Linear(hidden, len(LABELS)))
+                                 nn.Linear(hidden, outputs))
 
     def forward(self, x):
         return self.net(x)
@@ -79,18 +81,24 @@ def _probs(head: Head, x: np.ndarray) -> np.ndarray:
 def train(encoder: str | None = None, epochs: int | None = None, patience: int = 10) -> dict:
     encoder = encoder or DEFAULT_ENCODER
     epochs = epochs or 200
-    ex = load_labeled()
+    ex = load_training()
     x = embed(encoder, [e.training_id for e in ex], [e.text for e in ex])
     y = np.array([e.target for e in ex], dtype=np.float32)
+    w = np.array([e.weight for e in ex], dtype=np.float32)
     tr = np.array([e.split == "train" for e in ex])
     va = np.array([e.split == "val" for e in ex])
-    xt, yt = torch.from_numpy(x[tr]).to(DEVICE), torch.from_numpy(y[tr]).to(DEVICE)
-    xv, yv = torch.from_numpy(x[va]).to(DEVICE), torch.from_numpy(y[va]).to(DEVICE)
+    t = lambda a: torch.from_numpy(a).to(DEVICE)  # noqa: E731
+    xt, yt, wt = t(x[tr]), t(y[tr]), t(w[tr])
+    xv, yv, wv = t(x[va]), t(y[va]), t(w[va])
 
     torch.manual_seed(0)
     head = Head(x.shape[1]).to(DEVICE)
     opt = torch.optim.AdamW(head.parameters(), lr=1e-3, weight_decay=1e-2)
-    loss_fn = nn.BCEWithLogitsLoss()       # soft targets: Jev's probabilities
+    bce = nn.BCEWithLogitsLoss(reduction="none")   # soft targets: Jev's probabilities
+
+    def loss_fn(logits, target, weight):           # weight 0 = no label for that output
+        return (bce(logits, target) * weight).sum() / weight.sum().clamp(min=1e-6)
+
     best, best_state, stale = float("inf"), None, 0
     for epoch in range(epochs):
         head.train()
@@ -98,11 +106,11 @@ def train(encoder: str | None = None, epochs: int | None = None, patience: int =
         for i in range(0, len(xt), 256):
             idx = perm[i:i + 256]
             opt.zero_grad()
-            loss_fn(head(xt[idx]), yt[idx]).backward()
+            loss_fn(head(xt[idx]), yt[idx], wt[idx]).backward()
             opt.step()
         head.eval()
         with torch.no_grad():
-            val = loss_fn(head(xv), yv).item()
+            val = loss_fn(head(xv), yv, wv).item()
         if val < best - 1e-5:
             best, stale = val, 0
             best_state = {k: v.detach().clone() for k, v in head.state_dict().items()}
@@ -111,23 +119,34 @@ def train(encoder: str | None = None, epochs: int | None = None, patience: int =
             if stale >= patience:
                 break
     head.load_state_dict(best_state)
-    rep = metrics.report(_probs(head, x[va]), y[va])
+    jev_va = va & (w[:, 0] > 0)
+    rep = metrics.report(_probs(head, x[jev_va])[:, :len(LABELS)], y[jev_va][:, :len(LABELS)])
+    marked = np.array([e.verdict is not None for e in ex])
+    if marked.any():   # fit on your verdicts (all in train, so this is fit, not held-out)
+        p = _probs(head, x[marked])[:, -1]
+        v = np.array([e.verdict for e in ex if e.verdict is not None])
+        rep["_learned"] = {"verdicts": int(marked.sum()),
+                           "agree": round(float(np.mean((p >= 0.5) == v)), 4),
+                           "past_threshold": round(float(np.mean(
+                               np.where(v, p >= mail_jev.YES, p <= mail_jev.NO))), 4)}
     tag = f"{LABEL_SOURCE}:{encoder.split('/')[-1]}:{mail_jev.RUBRIC_VERSION}"
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"state_dict": best_state, "encoder": encoder, "labels": LABELS,
+    torch.save({"state_dict": best_state, "encoder": encoder, "labels": OUTPUTS,
                 "dim": int(x.shape[1]), "rubric": mail_jev.RUBRIC_VERSION, "tag": tag,
                 "trained_on": int(tr.sum()), "val": rep}, MODEL_PATH)
     print(json.dumps(rep, indent=2))
-    print(f"head stopped at epoch {epoch + 1}, val BCE {best:.4f}; saved {MODEL_PATH.name} ({tag})")
+    print(f"head stopped at epoch {epoch + 1}, val loss {best:.4f}; saved {MODEL_PATH.name} ({tag})")
     print("model val ->", metrics.summary_line(rep))
     return rep
 
 
 def _load():
+    """The saved head. Models from before the learned output (Jev labels only)
+    still load; they just write no `important` score."""
     ckpt = torch.load(MODEL_PATH, map_location=DEVICE)
-    if ckpt["labels"] != LABELS:
+    if ckpt["labels"][:len(LABELS)] != LABELS:
         raise SystemExit("Saved model's labels differ from mail_jev.QUESTIONS — retrain.")
-    head = Head(ckpt["dim"]).to(DEVICE)
+    head = Head(ckpt["dim"], outputs=len(ckpt["labels"])).to(DEVICE)
     head.load_state_dict(ckpt["state_dict"])
     return ckpt, head
 
@@ -136,7 +155,7 @@ def evaluate(split: str = "val") -> dict:
     ckpt, head = _load()
     ex = [e for e in load_labeled() if e.split == split]
     x = embed(ckpt["encoder"], [e.training_id for e in ex], [e.text for e in ex])
-    rep = metrics.report(_probs(head, x), np.array([e.target for e in ex]))
+    rep = metrics.report(_probs(head, x)[:, :len(LABELS)], np.array([e.target for e in ex]))
     print(json.dumps(rep, indent=2))
     print(f"model {split} ->", metrics.summary_line(rep))
     return rep
@@ -153,7 +172,7 @@ def predict(missing: bool = False) -> int:
     texts = [text_of(m) for m in msgs]
     x = embed(ckpt["encoder"], [m["training_id"] for m in msgs], texts)
     probs = _probs(head, x)
-    rows = [(m["training_id"], dict(zip(LABELS, map(float, p))),
+    rows = [(m["training_id"], dict(zip(ckpt["labels"], map(float, p))),
              hashlib.sha256(t.encode("utf-8")).hexdigest()) for m, t, p in zip(msgs, texts, probs)]
     mail_dataset.save_labels(rows, LABEL_SOURCE, ckpt["tag"], ckpt["encoder"])
     print(f"wrote {len(rows)} local labels ({ckpt['tag']})")

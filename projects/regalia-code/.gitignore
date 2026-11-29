@@ -1,0 +1,6 @@
+/vscode/
+/.tools/
+/.build/
+/VSCode-win32-x64/
+/dist/
+/*.vsix

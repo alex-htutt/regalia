@@ -66,6 +66,17 @@ DEFAULT_VOICE_STYLE: dict = {
     "pause": "normal",      # end-of-turn silence before a spoken turn is taken as finished
 }
 
+# Build/run output the Browse map skips unless the user edits the list. One
+# pattern per line: a bare name matches any file or folder with that name, a
+# trailing "/" means folders only, and a "/" elsewhere matches a vault path.
+# Kept to output nobody browses: `run_[0-9]*/` is timestamped experiment runs.
+DEFAULT_VAULT_IGNORE = "\n".join((
+    "*.o", "*.pyc", "run_[0-9]*/", "dist/", "build/", "target/",
+    "coverage/", "wandb/", "mlruns/",
+))
+VAULT_IGNORE_MAX_LINES = 200
+VAULT_IGNORE_MAX_LINE = 200
+
 # Every key the store accepts, with its default. Unknown keys are rejected so a
 # typo'd POST can't silently plant garbage. For the backend/email knobs, "" means
 # "not set here — fall through to the env var, then the built-in default" (the
@@ -73,6 +84,7 @@ DEFAULT_VOICE_STYLE: dict = {
 # the user actually typed into Settings.
 DEFAULTS: dict = {
     "theme": "dark",           # "dark" | "light"
+    "design": "classic",       # "classic" (Geist) | "terminal" (text/CLI skin + command prompt)
     "accent": "",              # hex like "#e7c59a"; empty = theme default
     "default_tier": "fast",    # tier newly-created chats start on
     "landing_enabled": True,   # show the scrollytelling landing page
@@ -80,6 +92,9 @@ DEFAULTS: dict = {
     "autoupdate": False,       # self-replace + relaunch when out of date (frozen builds)
     "onboarded": False,        # has the first-run setup wizard been completed/skipped?
     "vault_path": "",          # vault root override; empty = repo root (restart to apply)
+    "vault_ignore": DEFAULT_VAULT_IGNORE,  # Browse-map skip patterns, one per line (app._VaultScan)
+    "vault_gitignore": True,   # also skip what each project's own .gitignore ignores
+    "vault_starred_folders": {},  # vault identity -> relative folder paths
     "anthropic_api_key": "",   # secret — masked by the API
     "openai_api_key": "",      # secret — masked by the API
     "gemini_api_key": "",      # secret — masked by the API
@@ -113,6 +128,10 @@ DEFAULTS: dict = {
     "voice_style": copy.deepcopy(DEFAULT_VOICE_STYLE),  # spoken-reply customization
     "voice_tier": "",          # header voice command tier ("" = follow default_tier)
     "voice_model": "",         # header voice command model ("" = that tier's default)
+    # ── study (Quests → Today) ──
+    "study_autoprep": True,    # write the next quest / practice / probe in the background
+    "study_tier": "",          # tier study prep runs on ("" = follow default_tier)
+    "arc_notes_dir": "courses",  # vault folder learned arc concepts are written to ("" = off)
     "personalization": copy.deepcopy(DEFAULT_PERSONALIZATION),  # overview briefing profile
     # ── email OAuth client (app identity, not per-user tokens) ──
     "ms_oauth_client_id": "",     # Azure public-client app id (not a secret)
@@ -126,6 +145,9 @@ SECRET_KEYS = frozenset({
 })
 
 _VALID_THEMES = ("dark", "light")
+# The interface style, independent of the dark/light theme. "classic" is the
+# Geist design; "terminal" re-skins the same markup and adds the command prompt.
+_VALID_DESIGNS = ("classic", "terminal")
 # Ambient/decorative animation. "auto" follows the OS prefers-reduced-motion
 # flag; "full"/"reduced" pin it. Windows drives that flag from one coarse
 # "animation effects" checkbox, so people who only meant to stop window
@@ -136,14 +158,14 @@ _VALID_TIERS = ("fast", "smart", "openai", "gemini", "vertex", "chatgpt", "googl
 # Store keys that are plain booleans (coerced from any truthy value, never
 # string-stripped like the rest).
 _BOOL_KEYS = ("landing_enabled", "autoupdate", "onboarded",
-              "voice_wake", "voice_speak", "voice_edit")
+              "voice_wake", "voice_speak", "voice_edit", "vault_gitignore", "study_autoprep")
 
 # Store keys that must parse as a positive integer when non-empty.
 _INT_KEYS = ("codex_cli_timeout", "claude_cli_timeout", "gemini_cli_timeout", "news_ttl")
 
 # Store keys whose value is a structured dict, not a string/bool. Validated by a
 # dedicated cleaner and skipped by the generic string-strip pass in update().
-_DICT_KEYS = ("personalization", "voice_style")
+_DICT_KEYS = ("personalization", "voice_style", "vault_starred_folders")
 
 _lock = threading.Lock()
 
@@ -321,6 +343,38 @@ def _clean_personalization(raw) -> dict:
     return out
 
 
+def starred_folder_path(value) -> str:
+    """A portable vault-relative folder path, including paths removed since starring."""
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        raise ValueError("Provide a relative folder path.")
+    if any(ord(c) < 32 for c in value) or "\\" in value or ":" in value or \
+            any(part in ("", ".", "..") for part in value.split("/")):
+        raise ValueError("Folder paths must stay inside the vault.")
+    return value
+
+
+def _clean_vault_starred_folders(value) -> dict:
+    if not isinstance(value, dict) or len(value) > 32:
+        raise ValueError("Starred folders must be grouped by vault (at most 32 vaults).")
+    cleaned = {}
+    for key, folders in value.items():
+        if not isinstance(key, str) or len(key) != 24 or any(c not in "0123456789abcdef" for c in key):
+            raise ValueError("Invalid vault identity for starred folders.")
+        if not isinstance(folders, list) or len(folders) > 100:
+            raise ValueError("Keep at most 100 starred folders per vault.")
+        cleaned[key] = list(dict.fromkeys(starred_folder_path(folder) for folder in folders))
+    return cleaned
+
+
+def vault_stars_revision() -> str:
+    """A stat-only preference fingerprint; never read settings in the vault poll."""
+    try:
+        stat = CONFIG_PATH.stat()
+        return f"{stat.st_mtime_ns}:{stat.st_size}"
+    except OSError:
+        return "0"
+
+
 def update(changes: dict) -> dict:
     """Validate + merge a partial dict into the store; returns the new config.
     Raises ValueError with a UI-safe message on a bad key/value."""
@@ -331,12 +385,16 @@ def update(changes: dict) -> dict:
             raise ValueError(f"Unknown setting: {k!r}")
     if "theme" in changes and changes["theme"] not in _VALID_THEMES:
         raise ValueError(f"theme must be one of {_VALID_THEMES}")
+    if "design" in changes and changes["design"] not in _VALID_DESIGNS:
+        raise ValueError(f"design must be one of {_VALID_DESIGNS}")
     if "motion" in changes and changes["motion"] not in _VALID_MOTION:
         raise ValueError(f"motion must be one of {_VALID_MOTION}")
     if "default_tier" in changes and changes["default_tier"] not in _VALID_TIERS:
         raise ValueError(f"default_tier must be one of {_VALID_TIERS}")
     if changes.get("voice_tier") and changes["voice_tier"] not in _VALID_TIERS:
         raise ValueError(f"voice_tier must be one of {_VALID_TIERS} (or empty)")
+    if changes.get("study_tier") and changes["study_tier"] not in _VALID_TIERS:
+        raise ValueError(f"study_tier must be one of {_VALID_TIERS} (or empty)")
     for bk in _BOOL_KEYS:
         if bk in changes:
             changes[bk] = bool(changes[bk])
@@ -344,12 +402,21 @@ def update(changes: dict) -> dict:
         changes["personalization"] = _clean_personalization(changes["personalization"])
     if "voice_style" in changes:
         changes["voice_style"] = _clean_voice_style(changes["voice_style"])
+    if "vault_starred_folders" in changes:
+        changes["vault_starred_folders"] = _clean_vault_starred_folders(changes["vault_starred_folders"])
     for k in changes:
         if k in _BOOL_KEYS or k in _DICT_KEYS:
             continue
         if not isinstance(changes[k], str):
             raise ValueError(f"{k} must be a string")
         changes[k] = changes[k].strip()
+    if "vault_ignore" in changes:
+        lines = changes["vault_ignore"].splitlines()
+        if len(lines) > VAULT_IGNORE_MAX_LINES or any(len(l) > VAULT_IGNORE_MAX_LINE for l in lines):
+            raise ValueError(f"vault_ignore allows {VAULT_IGNORE_MAX_LINES} patterns "
+                             f"of at most {VAULT_IGNORE_MAX_LINE} characters")
+        if any(".." in l.strip().strip("/").split("/") for l in lines):
+            raise ValueError("vault_ignore patterns can't contain '..'")
     if changes.get("accent") and not _looks_like_hex(changes["accent"]):
         raise ValueError("accent must be a hex color like #e7c59a (or empty)")
     for k in _INT_KEYS:

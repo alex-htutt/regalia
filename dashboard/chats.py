@@ -83,6 +83,8 @@ def _meta(obj: dict) -> dict:
         "updated": obj.get("updated"),
         "tier": obj.get("tier") or "fast",
         "messages": len(obj.get("messages") or []),
+        "area": obj.get("area") or "",
+        "vault": obj.get("vault") or "",
     }
 
 
@@ -135,6 +137,7 @@ def save_chat(obj: dict) -> dict:
     if not isinstance(obj, dict):
         raise ChatStoreError("Chat must be an object.", 400)
     path = _chat_path(obj.get("id") or "")
+    obj["area"] = area_path(obj.get("area", ""))
     msgs = obj.get("messages")
     obj["messages"] = [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
     obj["updated"] = time.time()
@@ -144,13 +147,28 @@ def save_chat(obj: dict) -> dict:
     return obj
 
 
-def create_chat(tier: str = "fast") -> dict:
+def area_path(value) -> str:
+    """A portable vault-relative folder reference, never an absolute path."""
+    if not isinstance(value, str):
+        raise ChatStoreError("Choose a work area.", 400)
+    value = value.replace("\\", "/").strip()
+    if not value:
+        return ""
+    if value.startswith("/") or ":" in value or any(
+            part in ("", ".", "..") or part.startswith(".") for part in value.split("/")):
+        raise ChatStoreError("Work area must be a visible vault-relative folder.", 400)
+    return value
+
+
+def create_chat(tier: str = "fast", area: str = "", vault: str = "") -> dict:
     """Mint a new empty conversation with defaults and persist it.
     `tier` seeds the conversation's model tier (the Settings default)."""
     now = time.time()
     obj = {
         "id": f"c_{uuid.uuid4().hex}",
         "title": DEFAULT_TITLE,
+        "area": area_path(area),
+        "vault": vault,
         "created": now,
         "updated": now,
         "tier": tier if tier in VALID_TIERS else "fast",

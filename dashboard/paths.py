@@ -31,6 +31,9 @@ def checkout_root() -> Path | None:
     if not is_frozen():
         return None
     exe = Path(sys.executable).resolve()
+    # macOS bundle: dist/Regalia.app/Contents/MacOS/Regalia -> treat as dist/Regalia.app
+    if exe.parent.name == "MacOS" and exe.parent.parent.name == "Contents":
+        exe = exe.parent.parent.parent
     root = exe.parent.parent
     return root if exe.parent.name == "dist" and (root / "launch.py").is_file() else None
 

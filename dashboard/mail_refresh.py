@@ -51,15 +51,62 @@ def _collect_recent() -> None:
             print(f"mail_refresh: {account['id']}: {e.message}", file=sys.stderr)
 
 
-def _predict_missing() -> None:
+def _classifier(*args: str, timeout: int = PREDICT_TIMEOUT) -> bool:
+    """Run one mail-classifier command; one at a time across refresh + retrain."""
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    done = subprocess.run(
-        ["uv", "run", "mail-classifier", "predict", "--missing"], cwd=CLASSIFIER_DIR,
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=PREDICT_TIMEOUT,
-        creationflags=flags)
+    with _model_lock:
+        done = subprocess.run(
+            ["uv", "run", "mail-classifier", *args], cwd=CLASSIFIER_DIR,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout,
+            creationflags=flags)
     if done.returncode:
         tail = done.stderr.decode("utf-8", "replace")[-500:]
-        print(f"mail_refresh: predict exited {done.returncode}: {tail}", file=sys.stderr)
+        print(f"mail_refresh: {args[0]} exited {done.returncode}: {tail}", file=sys.stderr)
+    return done.returncode == 0
+
+
+def _predict_missing() -> None:
+    _classifier("predict", "--missing")
+
+
+# ── Retrain on your verdicts ──────────────────────────────────────────────────
+# Marking mail important / not important schedules a retrain RETRAIN_DELAY
+# seconds after the last mark, so a burst of clicks costs one training run.
+# Training reuses cached embeddings, so it's the head only. A full predict
+# follows, because the retrained model keeps its tag and --missing would skip
+# everything it already scored.
+
+RETRAIN_DELAY = 90
+TRAIN_TIMEOUT = 1800
+_model_lock = threading.Lock()
+_retrain_timer: threading.Timer | None = None
+retrain_state = {"status": "idle", "finished": None}   # read by the panel route
+
+
+def _retrain() -> None:
+    retrain_state["status"] = "training"
+    try:
+        ok = _classifier("train", timeout=TRAIN_TIMEOUT) and _classifier("predict")
+        retrain_state["status"] = "idle" if ok else "failed"
+    except Exception as e:  # noqa: BLE001 — background work never surfaces as a page error
+        retrain_state["status"] = "failed"
+        print(f"mail_refresh: retrain {type(e).__name__}: {e}", file=sys.stderr)
+    retrain_state["finished"] = time.time()
+
+
+def schedule_retrain(delay: float = RETRAIN_DELAY) -> bool:
+    """(Re)start the debounce timer. False when no model can be trained here."""
+    global _retrain_timer
+    if not available():
+        return False
+    with _lock:
+        if _retrain_timer is not None:
+            _retrain_timer.cancel()
+        _retrain_timer = threading.Timer(delay, _retrain)
+        _retrain_timer.daemon = True
+        _retrain_timer.start()
+        retrain_state["status"] = "scheduled"
+    return True
 
 
 def run_once() -> None:

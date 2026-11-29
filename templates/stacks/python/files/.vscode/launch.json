@@ -1,0 +1,7 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {"name": "Run current file", "type": "debugpy", "request": "launch", "program": "${file}", "console": "integratedTerminal"},
+    {"name": "Run tests", "type": "debugpy", "request": "launch", "module": "pytest", "args": ["-q"], "console": "integratedTerminal"}
+  ]
+}

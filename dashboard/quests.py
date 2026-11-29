@@ -50,6 +50,7 @@ import json
 import mimetypes
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -58,6 +59,7 @@ from datetime import date
 from pathlib import Path
 
 import paths
+import quest_projects
 
 QUESTS_DIR = paths.data_dir() / ".quests"
 
@@ -204,6 +206,99 @@ def _clean_stage(raw) -> dict | None:
     }
 
 
+# ── Project setup (Regalia Code) ─────────────────────────────────────────────
+# The planner picks a stack template and names checks/stubs; the editor applies
+# them locally after a preview. Commands never run here, so this only validates
+# shape: one-line commands, relative paths that stay out of tool folders.
+
+MAX_SETUP_CHECKS = 6
+MAX_SETUP_FILES = 12
+MAX_SETUP_OPEN = 6
+_SETUP_PATH_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$")
+_RESERVED_DIRS = {".git", ".regalia", ".claude", ".vscode", "node_modules", ".venv"}
+
+
+def _setup_path(raw) -> str:
+    p = str(raw or "").strip().replace("\\", "/")
+    if p.startswith("/") or re.match(r"^[A-Za-z]:", p):
+        return ""      # absolute: a stub may only land inside the project
+    p = p.rstrip("/")
+    if not p or len(p) > 120 or not _SETUP_PATH_RE.match(p):
+        return ""
+    parts = p.split("/")
+    if any(part in ("..", ".") or part.lower() in _RESERVED_DIRS for part in parts):
+        return ""
+    return p
+
+
+def clean_setup(raw, n_stages: int, stack_ids=()) -> dict:
+    """The plan's `setup` block → the stored shape (empty fields when unusable)."""
+    import stacks  # local: keeps this store importable without the stack module
+    raw = raw if isinstance(raw, dict) else {}
+    stack = str(raw.get("stack") or "").strip().lower()
+    if stack not in set(stack_ids):
+        stack = ""
+    checks, seen = [], set()
+    for c in raw.get("checks") or []:
+        c = stacks.clean_check(c)
+        if c and c["id"] not in seen:
+            seen.add(c["id"])
+            checks.append(c)
+        if len(checks) >= MAX_SETUP_CHECKS:
+            break
+    stage_rows = []
+    for i in range(max(0, n_stages)):
+        row = (raw.get("stages") or [])[i] if i < len(raw.get("stages") or []) else {}
+        row = row if isinstance(row, dict) else {}
+        ids = [str(x).strip().lower() for x in row.get("checks") or [] if isinstance(x, str)]
+        opened = [p for p in (_setup_path(x) for x in row.get("open") or []) if p]
+        stage_rows.append({"checks": [x for x in dict.fromkeys(ids) if x in seen][:MAX_SETUP_CHECKS],
+                           "open": list(dict.fromkeys(opened))[:MAX_SETUP_OPEN]})
+    files, paths_seen = [], set()
+    for f in raw.get("files") or []:
+        if not isinstance(f, dict):
+            continue
+        p = _setup_path(f.get("path"))
+        if p and p not in paths_seen:
+            paths_seen.add(p)
+            files.append({"path": p, "purpose": _line(f.get("purpose"), 160)})
+        if len(files) >= MAX_SETUP_FILES:
+            break
+    return {"stack": stack, "checks": checks, "stages": stage_rows, "files": files}
+
+
+def _clean_evidence(q: dict, raw) -> dict | None:
+    """A client's check-run record for `finish`. Self-reported: the editor ran
+    the commands, so this is the user's own record with a log, not proof."""
+    if not isinstance(raw, dict):
+        return None
+    log = raw.get("log")
+    if log is not None and not any(r.get("id") == log for r in q.get("resources") or []):
+        raise QuestStoreError("The evidence log isn't attached to this quest.", 400)
+    commit = str(raw.get("commit") or "")
+    rows = []
+    for c in (raw.get("checks") or [])[:MAX_SETUP_CHECKS]:
+        if not isinstance(c, dict):
+            continue
+        try:
+            code = int(c["exit"]) if c.get("exit") is not None else None
+            ms = max(0, int(c.get("ms") or 0))
+        except (TypeError, ValueError):
+            code, ms = None, 0
+        rows.append({"id": _line(c.get("id"), 32), "name": _line(c.get("name"), 60),
+                     "exit": code, "passed": c.get("passed") is True, "ms": ms,
+                     "timed_out": c.get("timed_out") is True})
+    return {
+        "summary": _line(raw.get("summary"), 240),
+        "passed": raw.get("passed") is True and bool(rows) and all(r["passed"] for r in rows),
+        "commit": commit if re.match(r"^[0-9a-f]{7,40}$", commit) else "",
+        "dirty": raw.get("dirty") is True,
+        "log": log,
+        "checks": rows,
+        "ts": time.time(),
+    }
+
+
 # ── Persistence ──────────────────────────────────────────────────────────────
 
 def _check_id(qid) -> str:
@@ -325,6 +420,9 @@ def view(q: dict) -> dict:
     """The quest as the page may see it: recall answers only after an attempt,
     review answers never (the review action returns them one at a time)."""
     out = dict(q)
+    sess = q.get("session")
+    if sess and time.time() - _session_last(q) > SESSION_GAP:
+        out["session"] = None          # idle: over in effect; the next XP closes it
     stages = []
     for s in q.get("stages") or []:
         s = dict(s)
@@ -409,6 +507,8 @@ def _summary(q: dict) -> dict:
         "created": q.get("created"), "updated": q.get("updated"),
         "progress": _progress(q),
         "current": cur.get("title") if cur else "",
+        "current_min": (cur.get("target_min") or 0) if cur else 0,
+        "starter": (cur.get("starter") or "") if cur and not cur.get("started") else "",
         "stage_marks": ["cleared" if s.get("cleared") else
                         ("active" if i == idx else "open") for i, s in enumerate(stages)],
         "kinds": [s.get("kind") or "do" for s in stages],
@@ -417,6 +517,10 @@ def _summary(q: dict) -> dict:
         "session_xp": (q.get("session") or {}).get("xp", 0),
         "error": q.get("error") or "",
         "arc": q.get("arc") or "",
+        "bridge": q.get("bridge") or [],
+        # Vault-relative folder of the quest's code project (quest_projects.py).
+        "project": (q.get("project") or {}).get("path") or "",
+        "code": quest_projects.wants_project(q),
     }
 
 
@@ -461,13 +565,15 @@ def load_view(qid: str) -> dict:
         return view(_read(qid))
 
 
-def due_reviews() -> list[dict]:
-    """Every review card due today across live quests, without answers, in an
+def due_reviews(limit: int | None = None) -> list[dict]:
+    """Review cards due today across live quests, without answers, in an
     interleaved order: round-robin over (quest, stage) so consecutive cards come
     from different material (interleaving helps for confusable problem types),
-    and the best-learned card goes last so a run ends on a likely success."""
+    and the best-learned card goes last so a run ends on a likely success.
+    With `limit`, a backlog (after time away) is cut to the most overdue
+    cards, least-learned first on a tie; the rest stay due for the next run."""
     today = _today().isoformat()
-    groups: dict = {}
+    picked: list[tuple] = []
     with _lock:
         for qid in _all_ids():
             try:
@@ -479,11 +585,16 @@ def due_reviews() -> list[dict]:
             for r in q.get("reviews") or []:
                 if r.get("retired") or r.get("due", "9") > today:
                     continue
-                groups.setdefault((qid, r.get("stage")), []).append({
+                picked.append(((qid, r.get("stage")), r.get("due") or "", {
                     "qid": qid, "quest": q.get("title") or "", "course": q.get("course") or "",
                     "id": r["id"], "prompt": r["prompt"], "stage_title": r.get("stage_title") or "",
                     "step": r.get("step", 0),
-                })
+                }))
+    if limit and len(picked) > limit:
+        picked = sorted(picked, key=lambda t: (t[1], t[2]["step"]))[:limit]
+    groups: dict = {}
+    for lane_key, _due, card in picked:
+        groups.setdefault(lane_key, []).append(card)
     lanes = [g for _, g in sorted(groups.items(), key=lambda kv: str(kv[0]))]
     cards = [c for lane in lanes for c in lane]
     if not cards:
@@ -545,7 +656,7 @@ def revision() -> str:
 # ── Lifecycle ────────────────────────────────────────────────────────────────
 
 def create_quest(assignment: str, title: str = "", course: str = "", due: str = "",
-                 source: str = "manual", arc: str = "", concepts=()) -> dict:
+                 source: str = "manual", arc: str = "", concepts=(), bridge=()) -> dict:
     """Store a new quest in the 'forging' state; the plan arrives via apply_plan()."""
     text = str(assignment or "").strip()[:ASSIGNMENT_MAX_CHARS]
     if not text and not str(title or "").strip():
@@ -555,7 +666,7 @@ def create_quest(assignment: str, title: str = "", course: str = "", due: str = 
         "id": f"q_{uuid.uuid4().hex}",
         "title": _line(title, 120) or _line(text, 60) or "New quest",
         "assignment": text, "course": _line(course, 40), "due": _clean_due(due),
-        "status": "forging", "error": "", "source": source,
+        "status": "forging", "error": "", "source": source, "forge_pid": os.getpid(),
         "summary": "", "distraction": {"likely": "", "barrier": ""},
         "stages": [], "active_stage": 0, "backlog": [],
         "xp": 0, "log": [], "lessons": [], "outputs": [],
@@ -564,6 +675,8 @@ def create_quest(assignment: str, title: str = "", course: str = "", due: str = 
         # Set when an arc (arcs.py) forged this quest for some of its concepts.
         "arc": arc if isinstance(arc, str) and re.match(r"^a_[0-9a-f]{32}$", arc) else "",
         "concepts": [str(c)[:40] for c in concepts][:8],
+        # A bridge project (arcs.bridge_pair): the two arcs whose ideas it joins.
+        "bridge": [b for b in bridge if isinstance(b, str) and re.match(r"^a_[0-9a-f]{32}$", b)][:2],
         "created": now, "updated": now,
     }
     with _lock:
@@ -573,8 +686,9 @@ def create_quest(assignment: str, title: str = "", course: str = "", due: str = 
     return q
 
 
-def apply_plan(qid: str, plan: dict) -> dict:
-    """Validate a model's quest plan and make the quest playable."""
+def apply_plan(qid: str, plan: dict, stack_ids=()) -> dict:
+    """Validate a model's quest plan and make the quest playable.
+    `stack_ids` are the vault's project templates the plan's `setup` may name."""
     if not isinstance(plan, dict):
         raise QuestStoreError("The plan wasn't a JSON object.", 502)
     stages = [s for s in (_clean_stage(r) for r in (plan.get("stages") or [])[:MAX_STAGES]) if s]
@@ -584,6 +698,7 @@ def apply_plan(qid: str, plan: dict) -> dict:
         q = _read(qid)
         q["stages"] = stages
         q["active_stage"] = 0
+        q["setup"] = clean_setup(plan.get("setup"), len(stages), stack_ids)
         q["summary"] = _line(plan.get("summary"), 300)
         dist = plan.get("distraction") if isinstance(plan.get("distraction"), dict) else {}
         q["distraction"] = {"likely": _line(dist.get("likely"), 120),
@@ -607,12 +722,130 @@ def apply_plan(qid: str, plan: dict) -> dict:
     return q
 
 
+def set_project(qid: str, path: str) -> dict:
+    """Record the quest's project folder (vault-relative; app.py validates it)."""
+    with _lock:
+        q = _read(qid)
+        q["project"] = {"path": str(path)[:300], "created": time.time()}
+        _write(q)
+    return q
+
+
+def week_reviews(since: float) -> dict:
+    """Review-card attempts graded since `since`, and how many were right."""
+    out = {"reviews": 0, "right": 0}
+    with _lock:
+        for path in QUESTS_DIR.glob("q_*.json") if QUESTS_DIR.is_dir() else []:
+            try:
+                q = _read(path.stem)
+            except QuestStoreError:
+                continue
+            for card in q.get("reviews") or []:
+                for h in card.get("history") or []:
+                    if (h.get("ts") or 0) >= since:
+                        out["reviews"] += 1
+                        out["right"] += h.get("grade") == "got"
+    return out
+
+
+OWNER_TTL = 2 * 3600   # seconds: no model job runs this long, so older work is orphaned
+
+
+def _pid_alive(pid: int) -> bool:
+    """Whether a process is running. Never os.kill(pid, 0) on Windows: there
+    it terminates the process instead of probing it."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() == 5         # access denied: it exists
+        try:
+            code = ctypes.c_ulong()
+            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def orphaned(pid, ts, before: float) -> bool:
+    """Work claimed at `ts` by process `pid`, seen by a process that started
+    at `before`: orphaned when it predates this process and its owner is gone.
+    Another live instance sharing the store keeps its own work. Records with
+    no owner (older ones) and anything past OWNER_TTL count as orphaned, which
+    also covers a reused pid."""
+    ts = ts or 0
+    if ts >= before or pid == os.getpid():
+        return False
+    return not pid or time.time() - ts > OWNER_TTL or not _pid_alive(pid)
+
+
+PREP_LEASE_TTL = 30 * 60   # seconds; the holder's ticker renews it every 10 min
+PREP_HANDOFF = 60          # seconds a holder must be quiet before an active instance takes over
+
+
+def prep_lease(handoff: bool = False) -> bool:
+    """Whether this process runs background prep for the store. One instance
+    does, so two dashboards on one vault don't start the same model job twice
+    (the store lock is per process). The holder renews `.prep_owner` on every
+    pass; another process takes it over once the holder has exited or stopped
+    renewing for PREP_LEASE_TTL. With `handoff` (a pass the user caused, such
+    as finishing a quest), a holder quiet for PREP_HANDOFF gives way too, so
+    prep follows the window in use instead of waiting for the other's ticker.
+    Takeover writes then re-reads: two processes racing for a lapsed lease
+    settle on whichever wrote last."""
+    path = QUESTS_DIR / ".prep_owner"
+    me, now = os.getpid(), time.time()
+    try:
+        cur = json.loads(path.read_text(encoding="utf-8"))
+        pid, ts = int(cur.get("pid") or 0), float(cur.get("ts") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pid, ts = 0, 0.0
+    fresh = now - ts < (PREP_HANDOFF if handoff else PREP_LEASE_TTL)
+    if pid and pid != me and fresh and _pid_alive(pid):
+        return False
+    try:
+        QUESTS_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(QUESTS_DIR), prefix=".prep-", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"pid": me, "ts": now}, stream)
+        os.replace(tmp, path)
+        return int(json.loads(path.read_text(encoding="utf-8")).get("pid") or 0) == me
+    except (OSError, ValueError):
+        return False
+
+
+def interrupted_forges(before: float) -> list[str]:
+    """Quests still 'forging' since before `before` (the server process's
+    start) whose forging process is gone: their forge thread died with it."""
+    out = []
+    with _lock:
+        for path in sorted(QUESTS_DIR.glob("q_*.json")) if QUESTS_DIR.is_dir() else []:
+            try:
+                q = _read(path.stem)
+            except QuestStoreError:
+                continue
+            if q.get("status") == "forging" and orphaned(q.get("forge_pid"), q.get("updated"), before):
+                out.append(q["id"])
+    return out
+
+
 def set_forging(qid: str, error: str = "") -> dict:
     """Mark a quest as (re)forging, or as failed with a message."""
     with _lock:
         q = _read(qid)
         q["status"] = "error" if error else "forging"
         q["error"] = _line(error, 400)
+        if not error:
+            q["forge_pid"] = os.getpid()
         _write(q)
     return q
 
@@ -676,14 +909,49 @@ def _stage(q: dict, idx) -> dict:
     return stages[idx]
 
 
+SESSION_GAP = 2 * 3600   # seconds idle after which an open session counts as over
+
+
+def _close_session(q: dict, end: float) -> dict:
+    """Log the open session as ending at `end` and clear it; returns the closeout."""
+    sess = q["session"]
+    closeout = {"start": sess["start"], "end": max(end, sess["start"]), "xp": sess.get("xp", 0),
+                "done": sess.get("done") or [], "next": _next_action(q)}
+    q["sessions"] = ((q.get("sessions") or []) + [closeout])[-50:]
+    q["session"] = None
+    return closeout
+
+
+def _session_last(q: dict) -> float:
+    """When the open session last saw activity: its `last` stamp, or for a
+    session saved before stamps existed, the quest log's latest entry."""
+    sess = q["session"]
+    if sess.get("last"):
+        return sess["last"]
+    logged = [e.get("ts") or 0 for e in q.get("log") or []]
+    return max([sess["start"], *logged])
+
+
+def _open_session(q: dict, now: float) -> dict:
+    """The open session, starting one if there is none. A session idle for
+    SESSION_GAP (the learner left without ending it) is closed at its last
+    activity first, so a closeout never spans a day away."""
+    sess = q.get("session")
+    if sess and now - _session_last(q) > SESSION_GAP:
+        _close_session(q, _session_last(q))
+        sess = None
+    if not sess:
+        sess = q["session"] = {"start": now, "last": now, "xp": 0, "done": []}
+    return sess
+
+
 def _award(q: dict, kind: str, text: str, stage=None) -> dict:
     """Add XP to the quest and the open session (opening one if needed)."""
     amount = XP[kind]
     now = time.time()
     q["xp"] = (q.get("xp") or 0) + amount
-    sess = q.get("session")
-    if not sess:
-        sess = q["session"] = {"start": now, "xp": 0, "done": []}
+    sess = _open_session(q, now)
+    sess["last"] = now
     sess["xp"] += amount
     if kind in ("checkpoint", "finish", "lesson"):
         sess["done"].append(_line(text, 200))
@@ -812,12 +1080,18 @@ def act(qid: str, action: str, **kw) -> dict:
             if (not s.get("cleared") and s.get("kind") == "learn"
                     and any(not k.get("attempted_at") for k in s.get("recall") or [])):
                 raise QuestStoreError("Do the closed-notes recall check before clearing this stage.", 409)
+            evidence = _clean_evidence(q, kw.get("evidence"))
             if not s.get("cleared"):
                 s["cleared"], s["cleared_at"], s["proof"] = True, time.time(), proof
                 s["started"] = True
+                if evidence is not None:
+                    # Checks ran: a failing run still finishes (the user's call),
+                    # but the stage says so. No evidence leaves `verified` unset.
+                    s["evidence"], s["verified"] = evidence, evidence["passed"]
                 award = _award(q, "finish", s["title"], si)
+                mark = "" if evidence is None or evidence["passed"] else " (unverified)"
                 q["outputs"] = (q.get("outputs") or []) + [
-                    {"ts": time.time(), "text": f"{s['title']} — {proof}"}]
+                    {"ts": time.time(), "text": f"{s['title']} — {proof}{mark}"}]
                 stages = q["stages"]
                 nxt = next((i for i, st in enumerate(stages) if not st.get("cleared")), None)
                 if nxt is None:
@@ -957,19 +1231,26 @@ def act(qid: str, action: str, **kw) -> dict:
                 card["due"] = today.isoformat()
             extra["card"] = {"id": card["id"], "step": card["step"], "due": card["due"],
                              "retired": card["retired"]}
+        elif action == "note":
+            # Activity from outside the page (a Claude Code session's diff stat).
+            # Recorded as an output, never XP: it isn't the user's own step.
+            text = _line(kw.get("text"), 300)
+            if len(text) < 3:
+                raise QuestStoreError("A note needs a few words.", 400)
+            source = re.sub(r"[^a-z0-9-]", "", str(kw.get("source") or "editor").lower())[:20]
+            q["outputs"] = ((q.get("outputs") or []) + [
+                {"ts": time.time(), "text": text, "source": source or "editor"}])[-200:]
+        elif action == "set_setup":
+            # `stack_ids` is supplied by app.py from the vault, never the client.
+            q["setup"] = clean_setup(kw.get("setup"), len(q.get("stages") or []),
+                                     kw.get("stack_ids") or ())
         elif action == "session_start":
-            if not q.get("session"):
-                q["session"] = {"start": time.time(), "xp": 0, "done": []}
+            _open_session(q, time.time())
         elif action == "session_end":
             sess = q.get("session")
             if sess:
-                closeout = {
-                    "start": sess["start"], "end": time.time(), "xp": sess["xp"],
-                    "done": sess.get("done") or [], "next": _next_action(q),
-                }
-                q["sessions"] = ((q.get("sessions") or []) + [closeout])[-50:]
-                q["session"] = None
-                extra["closeout"] = closeout
+                now, last = time.time(), _session_last(q)
+                extra["closeout"] = _close_session(q, last if now - last > SESSION_GAP else now)
         else:
             raise QuestStoreError(f"Unknown action '{action}'.", 400)
         _write(q)
@@ -1097,7 +1378,7 @@ def append_chat(qid: str, message: dict) -> dict:
         "role": role, "content": str(message.get("content") or "")[:40_000],
         "ts": time.time(),
     }
-    for key in ("model", "resources", "proposal", "attachments"):
+    for key in ("model", "resources", "proposal", "attachments", "viz"):
         if message.get(key):
             entry[key] = message[key]
     with _lock:

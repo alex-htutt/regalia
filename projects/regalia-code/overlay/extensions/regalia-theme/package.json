@@ -1,0 +1,16 @@
+{
+  "name": "regalia-theme",
+  "displayName": "Regalia Themes",
+  "description": "Regalia's black and white surfaces with a restrained amber accent.",
+  "publisher": "regalia",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Themes"],
+  "license": "MIT",
+  "contributes": {
+    "themes": [
+      { "id": "Regalia Dark", "label": "Regalia Dark", "uiTheme": "vs-dark", "path": "./themes/dark.json" },
+      { "id": "Regalia Light", "label": "Regalia Light", "uiTheme": "vs", "path": "./themes/light.json" }
+    ]
+  }
+}

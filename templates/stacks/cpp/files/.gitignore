@@ -1,0 +1,6 @@
+build/*
+!build/.gitkeep
+*.o
+*.exe
+.regalia/.nudge
+.regalia/.last-stop

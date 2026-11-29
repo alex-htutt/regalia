@@ -311,6 +311,25 @@ def _deadline_demand(day: date, deadlines: list[dict]) -> list[dict]:
     return sorted(out, key=lambda d: (d["priority"], d["days"]))
 
 
+STUDY_PRIORITY = 5           # beside spaced exam review: after urgent deadlines and research
+STUDY_BLOCK_MIN = 60         # ready learning work per study block (at most two a day)
+
+
+def _study_demand(items: list[dict] | None) -> list[dict]:
+    """Today's learning queue (study.py's ready items) → one or two named study
+    blocks, so the plan says what to learn, not just that there's time for it."""
+    ready = [i for i in items or [] if i.get("state") == "ready"]
+    if not ready:
+        return []
+    minutes = sum(i.get("minutes") or 20 for i in ready)
+    count = 1 if minutes <= STUDY_BLOCK_MIN else 2
+    names = [i.get("title") or "" for i in ready]
+    return [{"priority": STUDY_PRIORITY, "kind": "study", "days": 50,
+             "title": "Learning · " + names[n] if n < len(names) else "Learning",
+             "detail": ("then " + ", ".join(names[n + 1:n + 3])) if len(names) > n + 1 else "From Today"}
+            for n in range(count)]
+
+
 def _next_classes(day: date, store: dict) -> list[str]:
     """Titles of the next class day's classes within a week, for coursework labels."""
     for offset in range(1, 8):
@@ -381,11 +400,13 @@ def _assign_lanes(blocks: list[dict]) -> None:
 # ── The plan ─────────────────────────────────────────────────────────────────
 
 def plan_day(day: date, store: dict, deadlines: list[dict] | None = None,
-             now_min: int | None = None) -> dict:
+             now_min: int | None = None, study: list[dict] | None = None) -> dict:
     """Pure: the same inputs always produce the same plan.
 
     `now_min` (today only) keeps a reschedule from landing in time already past:
-    fixed commitments still show, but nothing new is planned before it."""
+    fixed commitments still show, but nothing new is planned before it.
+    `study` (today only) is the Quests → Today queue; its ready items name
+    the day's learning blocks."""
     settings = store.get("settings") or {}
     wake, bed = _minutes(settings.get("wake", "07:00")), _minutes(settings.get("bed", "23:00"))
     if bed <= wake:
@@ -396,7 +417,8 @@ def plan_day(day: date, store: dict, deadlines: list[dict] | None = None,
     conflicts = sum(1 for a, b in zip(blocks, blocks[1:]) if b["start"] < a["end"])
     all_day = _all_day_events(day, store)
     away = next((e["title"] for e in all_day if e["away"]), "")
-    demand = _deadline_demand(day, deadlines or [])
+    demand = sorted(_deadline_demand(day, deadlines or []) + _study_demand(study),
+                    key=lambda d: (d["priority"], d["days"]))
     # Same-day study only makes sense before the exam; a marked slot says when it is.
     if any(b.get("exam") and b["end"] <= plan_from + 240 for b in blocks):
         demand = [d for d in demand if not (d["kind"] == "exam" and d["days"] == 0)]

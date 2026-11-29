@@ -1,0 +1,52 @@
+:root {
+	--control-radius: var(--vscode-cornerRadius-small, 4px);
+	--inner-radius: var(--vscode-cornerRadius-medium, 6px);
+	--muted: var(--vscode-descriptionForeground);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--vscode-editor-background); color: var(--vscode-foreground); font: var(--vscode-font-size, 13px)/1.5 var(--vscode-font-family); }
+main { max-width: 1160px; margin: 0 auto; padding: 32px 40px; }
+header, .brand, .section-heading, .start, footer, .connection { display: flex; align-items: center; gap: 12px; }
+header, .section-heading { justify-content: space-between; }
+.brand { font-weight: 600; }
+.brand-mark { display: inline-flex; color: var(--vscode-textLink-foreground); }
+.brand-mark svg { width: 32px; height: 32px; }
+.muted, .subtitle, .empty, .project-path, .detail, footer, .connection { color: var(--muted); }
+.intro { margin: 40px 0 24px; }
+.eyebrow { font-size: 11px; letter-spacing: .12em; color: var(--vscode-textLink-foreground); margin: 0 0 8px; }
+h1 { font-size: clamp(26px, 3vw, 36px); line-height: 1.2; letter-spacing: -.025em; font-weight: 600; margin: 0 0 12px; }
+.subtitle { margin: 0; }
+button { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); border: 1px solid var(--vscode-button-border, transparent); border-radius: var(--control-radius); font: inherit; padding: 8px 12px; cursor: pointer; }
+button:hover { background: var(--vscode-button-secondaryHoverBackground); }
+button.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+button.primary:hover { background: var(--vscode-button-hoverBackground); }
+button.quiet { color: var(--vscode-textLink-foreground); background: transparent; padding: 6px 8px; white-space: nowrap; }
+button.quiet:hover { background: var(--vscode-list-hoverBackground); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--vscode-focusBorder); outline-offset: 2px; }
+.start { flex-wrap: wrap; margin-bottom: 40px; }
+.columns { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 40px; }
+section { margin-bottom: 32px; min-width: 0; }
+.section-heading { margin-bottom: 12px; flex-wrap: wrap; gap: 4px; }
+h2 { font-size: 16px; font-weight: 600; margin: 0; }
+.project-row, .learning-row { display: flex; align-items: center; gap: 4px; border-radius: var(--inner-radius); }
+.project-row:hover, .learning-row:hover { background: var(--vscode-list-hoverBackground); }
+button.project-open, button.learning-open { display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0; border: 0; background: transparent; color: var(--vscode-foreground); text-align: left; padding: 12px 8px; }
+button.learning-open { flex-direction: column; align-items: flex-start; gap: 4px; }
+.project-icon { display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 32px; border-radius: var(--control-radius); background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); font: 600 16px var(--vscode-editor-font-family, monospace); }
+.project-info { display: flex; flex-direction: column; min-width: 0; gap: 4px; }
+.project-name { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.project-path { display: block; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detail { font-size: 11px; }
+.remove { font-size: 16px; color: var(--muted) !important; }
+.empty { margin: 8px 0 0; padding: 12px 8px; line-height: 1.7; }
+.connection { justify-content: space-between; flex-wrap: wrap; gap: 4px; font-size: 11px; margin: 0 0 20px; }
+.connection button { font-size: 11px; }
+.learning { min-width: 0; }
+.error { color: var(--vscode-errorForeground); background: var(--vscode-inputValidation-errorBackground); border: 1px solid var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground)); border-radius: var(--inner-radius); padding: 12px; margin: 0 0 24px; }
+footer { justify-content: space-between; flex-wrap: wrap; font-size: 11px; margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--vscode-widget-border, var(--vscode-panel-border)); }
+footer label { display: flex; align-items: center; gap: 8px; }
+input { accent-color: var(--vscode-textLink-foreground); margin: 0; }
+strong { font-weight: 600; }
+[hidden] { display: none !important; }
+@media (max-width: 820px) { main { padding: 24px; } .columns { grid-template-columns: 1fr; gap: 0; } .intro { margin-top: 32px; } }
+@media (max-width: 420px) { main { padding: 16px; } .project-row { flex-wrap: wrap; } .project-open { flex-basis: 100% !important; } .section-heading { align-items: flex-start; } }

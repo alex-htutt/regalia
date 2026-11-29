@@ -1,0 +1,9 @@
+{
+  "name": "Node.js",
+  "description": "Node.js with the built-in node:test runner, no dependencies.",
+  "checks": [
+    {"id": "tests", "name": "node --test", "cmd": "node --test", "timeout": 180}
+  ],
+  "install": [],
+  "extensions": ["Anthropic.claude-code"]
+}

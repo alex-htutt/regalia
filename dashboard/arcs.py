@@ -57,6 +57,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import tempfile
 import time
@@ -93,13 +94,35 @@ MINUTES = {"learn": (5, 25), "do": (15, 240)}   # a project may span several sit
 # higher-order problems arrive as soon as the level below holds, not after
 # "mastery" (Agarwal 2019: fact quizzes alone don't lift higher-order tests).
 LEVELS = ("apply", "analyze", "evaluate", "create")
-PROBLEM_TYPES = {"apply": ("calculate", "predict", "derive", "debug"),
-                 "analyze": ("compare", "which-applies", "connect"),
+PROBLEM_TYPES = {"apply": ("run", "implement", "calculate", "predict", "derive", "debug"),
+                 "analyze": ("experiment", "compare", "which-applies", "connect"),
                  "evaluate": ("critique", "choose"),
-                 "create": ("design", "pose")}
+                 "create": ("build", "design", "pose")}
+# Problem sets the learner asks for (start_problem_set): a complexity picks the
+# size, the Bloom levels it writes at, and how many problems; a source says
+# whether the model writes them ("make") or adapts existing published sets
+# ("find"), which keeps only problems whose source the research turned up.
+# They are ordinary practice runs (run["set"] marks them), so hints, grading,
+# XP and the practice schedule all work the same.
+COMPLEXITIES = {"warmup": {"levels": ("apply",), "count": 5, "minutes": (3, 8)},
+                "standard": {"levels": ("apply", "analyze"), "count": 4, "minutes": (10, 25)},
+                "challenge": {"levels": ("analyze", "evaluate", "create"), "count": 2, "minutes": (30, 90)}}
+SET_SOURCES = ("make", "find")
+SET_MAX = 6                   # problems per problem set
+SET_CONCEPTS = 4              # concepts one problem set covers
 RUBRIC_MAX = 5                # checklist criteria per project
 MARKS = ("met", "partly", "not")
 XP_PROJECT = 25               # once per project review, like a practice attempt
+# Study prep (app.py's _study_prep) writes the next thing ahead of time so the
+# learner never waits on a model or clicks through setup: probes for newly
+# started arcs, the next quest, the next section's detailed plan, and due
+# practice runs. A failed prep job retries after PREP_RETRY seconds, at most
+# PREP_TRIES times, then waits for the learner's own Retry.
+STATUSES = ("active", "queued", "archived")
+FOCUS = 3                     # active, unfinished arcs at once; queued ones wait their turn
+PREP_RETRY = 30 * 60
+PREP_TRIES = 3
+PLAN_GRACE = 10 * 60          # a finished probe waits this long for "Probe deeper" before prep maps it
 
 _ID_RE = re.compile(r"^a_[0-9a-f]{32}$")
 _PID_RE = re.compile(r"^p_[0-9a-f]{8}$")
@@ -142,6 +165,7 @@ def _upgrade(a: dict) -> dict:
     a.setdefault("sections", [])
     a.setdefault("practice_runs", [])
     a.setdefault("xp", 0)
+    a.setdefault("rank", 0)
     for p in a.get("probe") or []:
         p.setdefault("round", 1)
         p.setdefault("area", "")
@@ -215,6 +239,26 @@ def _norm(raw) -> str:
     return _SLUG_RE.sub("-", str(raw or "").lower()).strip("-")[:40]
 
 
+# Letter pairs are matched in capitals only ("A and B"), so a math option
+# about variables ("a and b are equal") is still shuffled.
+_POSITIONAL_RE = re.compile(r"\b(all|none|both|neither) of (the )?(above|these)\b|(?-i:\b[A-D] and [A-D]\b)"
+                            r"|\boptions? [a-d]\b", re.I)
+
+
+_rng = random.SystemRandom()
+
+
+def _shuffle_options(options: list[str], ans: int) -> tuple[list[str], int]:
+    """Models put the right option first far more often than chance (real
+    probes here: 34 of 38 at index 0 or 1, none at 3), which leaks the key.
+    Shuffle, unless an option refers to the others by position."""
+    if any(_POSITIONAL_RE.search(o) for o in options):
+        return options, ans
+    order = list(range(len(options)))
+    _rng.shuffle(order)
+    return [options[i] for i in order], order.index(ans)
+
+
 def _clean_probe_item(raw, rnd: int = 1) -> dict | None:
     if not isinstance(raw, dict):
         return None
@@ -243,6 +287,7 @@ def _clean_probe_item(raw, rnd: int = 1) -> dict | None:
             return None
         if not 0 <= ans < len(options):
             return None
+        options, ans = _shuffle_options(options, ans)
         item.update(kind="choice", options=options, answer=ans)
     else:
         answer = str(raw.get("answer") or "").strip()[:1200]
@@ -557,12 +602,70 @@ def target_level(c: dict) -> str:
 
 
 def _done_day(q: dict | None) -> date | None:
+    """The day a quest was completed: its last stage clearing. `updated` is
+    only the fallback, because review grading keeps rewriting a finished
+    quest and would slide the day forward."""
     if not q or q.get("status") != "complete":
         return None
+    cleared = max((s.get("cleared_at") or 0 for s in q.get("stages") or []), default=0)
     try:
-        return date.fromtimestamp(q.get("updated") or time.time())
+        return date.fromtimestamp(cleared or q.get("updated") or time.time())
     except (OSError, OverflowError, ValueError):
         return None
+
+
+SURE = 75   # confidence (%) that counts as "sure"
+
+
+def calibration(since: float) -> dict:
+    """How often the learner was right when sure: probe answers and practice
+    problems answered since `since` with confidence >= SURE. Feedback on both
+    performance and confidence judgments is what reduced overconfidence in
+    Callender et al. (2016). {"sure": n, "sure_right": n}."""
+    out = {"sure": 0, "sure_right": 0}
+    with quests._lock:
+        for aid in _all_ids():
+            try:
+                a = _read(aid)
+            except QuestStoreError:
+                continue
+            for p in a.get("probe") or []:
+                if (p.get("answered_at") or 0) < since or p.get("dont_know") or (p.get("confidence") or 0) < SURE:
+                    continue
+                right = p.get("correct") if p.get("kind") == "choice" else (p.get("grade") == "got" if p.get("grade") else None)
+                if right is not None:
+                    out["sure"] += 1
+                    out["sure_right"] += bool(right)
+            for r in a.get("practice_runs") or []:
+                for x in r.get("problems") or []:
+                    if (x.get("graded_at") or 0) >= since and (x.get("confidence") or 0) >= SURE and x.get("grade"):
+                        out["sure"] += 1
+                        out["sure_right"] += x["grade"] == "got"
+    return out
+
+
+def week(since: float) -> dict:
+    """Progress since `since` (epoch seconds) across every arc: concepts whose
+    quest completed, and practice problems graded (and how many were right)."""
+    out = {"concepts": 0, "problems": 0, "right": 0}
+    day = date.fromtimestamp(since)
+    with quests._lock:
+        for aid in _all_ids():
+            try:
+                a = _read(aid)
+            except QuestStoreError:
+                continue
+            linked = _linked(a)
+            st = _statuses(a, _states(linked))
+            for c in a.get("concepts") or []:
+                done = _done_day(linked.get(c.get("quest") or "")) if st.get(c["id"]) == "done" else None
+                out["concepts"] += bool(done and done >= day)
+            for r in a.get("practice_runs") or []:
+                for x in r.get("problems") or []:
+                    if (x.get("graded_at") or 0) >= since:
+                        out["problems"] += 1
+                        out["right"] += x.get("grade") == "got"
+    return out
 
 
 def _practice_due(a: dict, linked: dict, status: dict) -> dict:
@@ -652,6 +755,7 @@ def view(a: dict, linked: dict | None = None) -> dict:
                        for n, d, o in ((len(sc), sum(1 for c in sc if st[c["id"]] in ("known", "done")),
                                         sum(1 for c in sc if c.get("outline"))),)]
     out["next"] = [c["id"] for c in next_concepts(a, states)] if a.get("phase") == "learn" else []
+    out["recall_due"] = recall_due(a, linked, st) if a.get("phase") == "learn" else None
     out["detail_needed"] = detail_needed(a, states) if a.get("phase") == "learn" else ""
     live = [qid for qid, s in states.items() if s and s not in ("complete", "archived")]
     out["current_quest"] = live[-1] if live else ""
@@ -666,6 +770,32 @@ def view(a: dict, linked: dict | None = None) -> dict:
     return out
 
 
+RECALL_MIN = 3   # learn concepts a section needs before it gets a section recall
+
+
+def recall_due(a: dict, linked: dict, st: dict) -> dict | None:
+    """The first section ready for a section recall, or None: every learn
+    concept in it is known or done (at least two learned here), the last one
+    finished before today, and it hasn't been recalled yet. Writing out a whole
+    section from memory is free-recall retrieval practice (Karpicke & Blunt
+    2011), and a day's delay makes it retrieval rather than rereading.
+    {"section", "title", "n"}."""
+    done_before = a.get("section_recall") or {}
+    today = quests._today()
+    for s in a.get("sections") or []:
+        if s["id"] in done_before:
+            continue
+        lc = [c for c in a.get("concepts") or []
+              if c.get("section") == s["id"] and c.get("kind", "learn") == "learn"]
+        if len(lc) < RECALL_MIN or any(c.get("outline") or st.get(c["id"]) not in ("known", "done") for c in lc):
+            continue
+        days = [_done_day(linked.get(c.get("quest") or "")) for c in lc if st.get(c["id"]) == "done"]
+        days = [d for d in days if d]
+        if len(days) >= 2 and max(days) < today:
+            return {"section": s["id"], "title": s.get("title") or s["id"], "n": len(lc)}
+    return None
+
+
 def _summary(a: dict) -> dict:
     a = _upgrade(a)
     linked = _linked(a)
@@ -675,6 +805,10 @@ def _summary(a: dict) -> dict:
     done = sum(1 for c in concepts if st[c["id"]] in ("known", "done"))
     answered = sum(1 for p in a.get("probe") or [] if p.get("answered_at"))
     today = quests._today().isoformat()
+    learn = a.get("phase") == "learn"
+    live = [qid for qid, s in states.items() if s and s not in ("complete", "archived")]
+    run = next((r for r in a.get("practice_runs") or [] if r.get("status") == "open"), None)
+    by_id = {c["id"]: c for c in concepts}
     return {
         "id": a["id"], "title": a.get("title") or "Untitled arc", "course": a.get("course") or "",
         "due": a.get("due") or "", "status": a.get("status") or "active",
@@ -683,8 +817,30 @@ def _summary(a: dict) -> dict:
         "probe": {"n": len(a.get("probe") or []), "answered": answered},
         "complete": bool(concepts) and done == len(concepts),
         "practice_due": sum(1 for d in _practice_due(a, linked, st).values() if d <= today),
+        # What the study queue needs to say what's next without loading the arc.
+        "current_quest": live[-1] if live else "",
+        "next": [c["title"] for c in next_concepts(a, states)] if learn else [],
+        "detail_needed": detail_needed(a, states) if learn else "",
+        "recall_due": recall_due(a, linked, st) if learn else None,
+        "open_run": {"id": run["id"], "left": sum(1 for x in run.get("problems") or [] if not x.get("grade")),
+                     "n": len(run.get("problems") or []),
+                     "concepts": [by_id[c]["title"] for c in run.get("concepts") or [] if c in by_id]}
+                    if run else None,
+        "projects": [{"id": c["id"], "title": c["title"]} for c in concepts
+                     if c.get("kind") == "do" and st[c["id"]] == "done"
+                     and not (c.get("project") or {}).get("submitted_at")],
+        "rank": a.get("rank") or 0,
         "created": a.get("created"), "updated": a.get("updated"),
     }
+
+
+def _list_rank(s: dict):
+    """Active first (most recently touched first), then the queue in its own
+    order (rank, then oldest first), then archived."""
+    order = {"active": 0, "queued": 1, "archived": 2}.get(s["status"], 0)
+    if s["status"] == "queued":
+        return (order, s.get("rank") or 0, s.get("created") or 0)
+    return (order, 0, -(s.get("updated") or 0))
 
 
 def list_arcs() -> list[dict]:
@@ -696,7 +852,105 @@ def list_arcs() -> list[dict]:
             except QuestStoreError:
                 continue
         out = [_summary(a) for a in full]
-    return sorted(out, key=lambda s: (s["status"] == "archived", -(s.get("updated") or 0)))
+    return sorted(out, key=_list_rank)
+
+
+# ── Study prep (rules; app.py runs the jobs) ─────────────────────────────────
+
+def _prep_retry_ok(job: dict, now: float) -> bool:
+    """A failed job may be retried by prep: long enough after the failure (at
+    once if a restart interrupted it), and not too many times in a row."""
+    wait = 0 if job.get("interrupted") else PREP_RETRY
+    return bool(job.get("error")) and now - (job.get("ts") or 0) >= wait \
+        and (job.get("tries") or 0) < PREP_TRIES
+
+
+def prep_candidates(now: float | None = None) -> list[dict]:
+    """What study prep should write next, one job per arc at most, for active
+    arcs only: {"arc", "kind": probe | plan | section | next | practice,
+    "section", "tries"}. A probe that has been finished (every answer in, recall
+    self-graded) for PLAN_GRACE gets its concept map drawn. Ordered by what the
+    learner will reach first: an arc's next quest before its practice, and arcs
+    touched recently first."""
+    now = time.time() if now is None else now
+    today = quests._today().isoformat()
+    out = []
+    with quests._lock:
+        full = []
+        for aid in _all_ids():
+            try:
+                full.append(_read(aid))
+            except QuestStoreError:
+                continue
+        for a in sorted(full, key=lambda x: -(x.get("updated") or 0)):
+            if (a.get("status") or "active") != "active":
+                continue
+            job = a.get("job") or {}
+            if job and not _prep_retry_ok(job, now):
+                continue        # running, or failed and waiting
+            tries = (job.get("tries") or 0) if job else 0
+            want = None
+            if a.get("phase") == "probe":
+                probe = a.get("probe") or []
+                if not probe:
+                    want = {"kind": "probe"}
+                elif all(p.get("answered_at") and (p.get("kind") != "recall" or p.get("dont_know")
+                                                   or p.get("grade")) for p in probe)                         and now - max(p["answered_at"] for p in probe) >= PLAN_GRACE:
+                    want = {"kind": "plan"}
+            elif a.get("phase") == "learn":
+                linked = _linked(a)
+                states = _states(linked)
+                live = [q for q, s in states.items() if s and s not in ("complete", "archived")]
+                st = _statuses(a, states)
+                open_run = any(r.get("status") == "open" for r in a.get("practice_runs") or [])
+                due = _practice_due(a, linked, st)
+                if not live and next_concepts(a, states):
+                    want = {"kind": "next"}
+                elif not live and detail_needed(a, states):
+                    want = {"kind": "section", "section": detail_needed(a, states)}
+                elif not open_run and any(d <= today for d in due.values()):
+                    want = {"kind": "practice"}
+            if want and job and job.get("error"):
+                # Retry what failed, not something else, so a failing step
+                # can't be skipped past silently.
+                failed = {"probe": "probe", "plan": "section" if job.get("section") else "plan",
+                          "quest": "next", "practice": "" if job.get("set") else "practice"}.get(job.get("kind"))
+                if failed != want["kind"]:
+                    continue
+            if want:
+                out.append({"arc": a["id"], "section": "", **want, "tries": tries + (1 if job else 0)})
+    return out
+
+
+def promote_queued(focus: int = FOCUS) -> list[str]:
+    """Start queued arcs, in queue order, while fewer than `focus` active arcs
+    are unfinished. Returns the ids started (their probe is written by prep)."""
+    started = []
+    with quests._lock:
+        full = []
+        for aid in _all_ids():
+            try:
+                full.append(_read(aid))
+            except QuestStoreError:
+                continue
+        live = 0
+        for a in full:
+            if (a.get("status") or "active") != "active":
+                continue
+            st = _statuses(a, _quest_states(a))
+            concepts = a.get("concepts") or []
+            if not (concepts and all(st[c["id"]] in ("known", "done") for c in concepts)):
+                live += 1
+        queue = sorted((a for a in full if a.get("status") == "queued"),
+                       key=lambda a: (a.get("rank") or 0, a.get("created") or 0))
+        for a in queue:
+            if live >= focus:
+                break
+            a["status"] = "active"
+            _write(a)
+            started.append(a["id"])
+            live += 1
+    return started
 
 
 def load_arc(aid: str) -> dict:
@@ -712,17 +966,22 @@ def load_view(aid: str) -> dict:
 
 # ── Lifecycle ────────────────────────────────────────────────────────────────
 
-def create_arc(goal: str, title: str = "", course: str = "", due: str = "", pace=4) -> dict:
-    """A new arc waiting for its probe (job 'probe' — app.py starts the call)."""
+def create_arc(goal: str, title: str = "", course: str = "", due: str = "", pace=4,
+               status: str = "active", rank: int = 0) -> dict:
+    """A new arc waiting for its probe. An active arc starts with job 'probe'
+    (app.py starts the call); a queued one waits with no job, and study prep
+    writes its probe once promote_queued() starts it."""
     text = str(goal or "").strip()[:GOAL_MAX_CHARS]
     if not text:
         raise QuestStoreError("Say what you want to learn first.", 400)
+    if status not in ("active", "queued"):
+        raise QuestStoreError(f"Unknown status '{status}'.", 400)
     now = time.time()
     a = {
         "id": f"a_{uuid.uuid4().hex}", "title": _line(title, 120) or _line(text, 60),
         "goal": text, "course": _line(course, 40), "due": quests._clean_due(due),
-        "pace": _clean_pace(pace), "status": "active", "phase": "probe",
-        "job": {"kind": "probe", "error": "", "ts": now},
+        "pace": _clean_pace(pace), "status": status, "phase": "probe", "rank": _clean_rank(rank),
+        "job": {"kind": "probe", "error": "", "ts": now, "pid": os.getpid()} if status == "active" else None,
         "probe": [], "edge": "", "sections": [], "concepts": [], "quests": [], "note": "",
         "practice_runs": [], "xp": 0,
         "created": now, "updated": now,
@@ -732,6 +991,13 @@ def create_arc(goal: str, title: str = "", course: str = "", due: str = "", pace
             raise QuestStoreError(f"Too many arcs ({MAX_ARCS}) — delete some first.", 400)
         _write(a)
     return a
+
+
+def _clean_rank(raw) -> int:
+    try:
+        return max(0, min(int(raw), 999))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _clean_pace(raw) -> int:
@@ -761,9 +1027,30 @@ def claim_job(aid: str, kind: str, **extra) -> dict:
         job = a.get("job") or {}
         if job and not job.get("error"):
             raise QuestStoreError("Already working on this arc.", 409)
-        a["job"] = {"kind": kind, "error": "", "ts": time.time(), **extra}
+        a["job"] = {"kind": kind, "error": "", "ts": time.time(), "pid": os.getpid(), **extra}
         _write(a)
     return a
+
+
+def fail_interrupted(before: float) -> list[str]:
+    """Jobs still marked running that were claimed before `before` (the server
+    process's start) by a process that is gone lost their thread: mark them
+    failed so the arc isn't stuck on a spinner, and let prep retry them at once.
+    A second live instance sharing the store keeps its jobs (quests.orphaned)."""
+    out = []
+    with quests._lock:
+        for aid in _all_ids():
+            try:
+                a = _read(aid)
+            except QuestStoreError:
+                continue
+            job = a.get("job") or {}
+            if job and not job.get("error") and quests.orphaned(job.get("pid"), job.get("ts"), before):
+                job.update(error="Interrupted when the app restarted.", interrupted=True)
+                a["job"] = job
+                _write(a)
+                out.append(aid)
+    return out
 
 
 def clear_job(aid: str) -> None:
@@ -853,9 +1140,25 @@ def update_arc(aid: str, **fields) -> dict:
             goal = str(fields["goal"] or "").strip()[:GOAL_MAX_CHARS]
             if goal:
                 a["goal"] = goal
+        if "rank" in fields:
+            a["rank"] = _clean_rank(fields["rank"])
         if "status" in fields:
-            if fields["status"] not in ("active", "archived"):
+            if fields["status"] not in STATUSES:
                 raise QuestStoreError(f"Unknown status '{fields['status']}'.", 400)
+            if fields["status"] == "queued" and a.get("status") != "queued" and "rank" not in fields:
+                # Queued by hand: to the back of the queue, so the slot it frees
+                # goes to the next arc instead of straight back to this one.
+                ranks = []
+                for other in _all_ids():
+                    if other == aid:
+                        continue
+                    try:
+                        o = _read(other)
+                    except QuestStoreError:
+                        continue
+                    if o.get("status") == "queued":
+                        ranks.append(o.get("rank") or 0)
+                a["rank"] = _clean_rank(max(ranks, default=0) + 1)
             a["status"] = fields["status"]
         _write(a)
     return a
@@ -916,7 +1219,8 @@ def _confidence(raw):
 
 def act(aid: str, action: str, **kw) -> dict:
     """answer / grade (probe) · accept · edit / remove / add (concepts) ·
-    practice_hint / practice_answer / practice_grade (practice runs).
+    practice_hint / practice_answer / practice_grade (practice runs) ·
+    section_recall (a section written out from memory).
     Returns {"arc": view, ...extra}."""
     extra: dict = {}
     with quests._lock:
@@ -1079,6 +1383,29 @@ def act(aid: str, action: str, **kw) -> dict:
             if kw.get("grade") not in GRADES:
                 raise QuestStoreError("Grade is got, partly, or missed.", 400)
             pr.update(grade=kw["grade"], graded_by="self", graded_at=time.time())
+        elif action == "section_recall":
+            # The learner wrote the section out from memory, then marked the
+            # concepts they left out or got wrong: those come due for practice today.
+            linked = _linked(a)
+            st = _statuses(a, _states(linked))
+            due = recall_due(a, linked, st)
+            sec = str(kw.get("section") or "")
+            if not due or due["section"] != sec:
+                raise QuestStoreError("That section isn't ready for a recall.", 409)
+            text = str(kw.get("text") or "").strip()
+            if len(text) < 20:
+                raise QuestStoreError("Write out what you remember first.", 400)
+            in_sec = {c["id"]: c for c in a.get("concepts") or [] if c.get("section") == sec}
+            missed = [m for m in dict.fromkeys(kw.get("missed") or []) if m in in_sec]
+            today = quests._today().isoformat()
+            for cid in missed:
+                if st.get(cid) == "done":
+                    pr = in_sec[cid].setdefault("practice", {})
+                    if not pr.get("due") or pr["due"] > today:
+                        pr["due"] = today
+            a.setdefault("section_recall", {})[sec] = {"at": time.time(), "text": text[:6000],
+                                                       "missed": missed}
+            extra["missed"] = len(missed)
         else:
             raise QuestStoreError(f"Unknown action '{action}'.", 400)
         _write(a)
@@ -1187,7 +1514,7 @@ def _grade_problem(a: dict, r: dict, x: dict, grade: str, feedback: str, by: str
         r["status"] = "done"
 
 
-def start_next(aid: str) -> tuple[dict, list[dict]]:
+def start_next(aid: str, tries: int = 0) -> tuple[dict, list[dict]]:
     """Claim the 'quest' job and pick the next concepts (409 if a quest from
     this arc is still open, or nothing is ready)."""
     with quests._lock:
@@ -1209,7 +1536,7 @@ def start_next(aid: str) -> tuple[dict, list[dict]]:
                 raise QuestStoreError(f"Plan “{title}” in detail first.", 409)
             raise QuestStoreError("Nothing is ready to learn: every concept is known, done, "
                                   "or waiting on another.", 409)
-        a["job"] = {"kind": "quest", "error": "", "ts": time.time()}
+        a["job"] = {"kind": "quest", "error": "", "ts": time.time(), "pid": os.getpid(), "tries": tries}
         _write(a)
     return a, picked
 
@@ -1226,7 +1553,7 @@ def link_quest(aid: str, qid: str, concept_ids: list[str]) -> dict:
     return a
 
 
-def start_practice(aid: str, ahead: bool = False) -> tuple[dict, list[dict]]:
+def start_practice(aid: str, ahead: bool = False, tries: int = 0) -> tuple[dict, list[dict]]:
     """Claim the 'practice' job and pick what to practice: concepts due today,
     interleaved across sections (round-robin), weakest first within a section.
     `ahead` practices the least recently practiced done concepts when none are due."""
@@ -1255,9 +1582,46 @@ def start_practice(aid: str, ahead: bool = False) -> tuple[dict, list[dict]]:
             for lane in list(lanes.values()):
                 if lane and len(picked) < PRACTICE_MAX:
                     picked.append(lane.pop(0))
-        a["job"] = {"kind": "practice", "error": "", "ts": time.time(), "ahead": bool(ahead)}
+        a["job"] = {"kind": "practice", "error": "", "ts": time.time(), "pid": os.getpid(),
+                    "ahead": bool(ahead), "tries": tries}
         _write(a)
     return a, picked
+
+
+def start_problem_set(aid: str, complexity: str = "standard", source: str = "make",
+                      concepts=None, tries: int = 0) -> tuple[dict, list[dict], dict]:
+    """Claim the 'practice' job for a problem set the learner asked for. Unlike
+    scheduled practice it needs nothing to be due and may cover concepts still
+    being learned (in a quest, or ready next), since working problems is how
+    they get learned. `concepts` narrows it; otherwise the concepts in play now
+    come first, then learned ones, weakest first. → (arc, picked, set spec)."""
+    complexity = complexity if complexity in COMPLEXITIES else "standard"
+    source = source if source in SET_SOURCES else "make"
+    with quests._lock:
+        a = _read(aid)
+        job = a.get("job") or {}
+        if job and not job.get("error"):
+            raise QuestStoreError("Already working on this arc.", 409)
+        if any(r.get("status") == "open" for r in a.get("practice_runs") or []):
+            raise QuestStoreError("Finish the open practice run first.", 409)
+        linked = _linked(a)
+        st = _statuses(a, _states(linked))
+        ev = _evidence(a, linked)
+        rank = {"active": 0, "ready": 1, "done": 2, "known": 3}
+        pool = [c for c in _ordered(a) if st.get(c["id"]) in rank and not c.get("outline")]
+        wanted = {_norm(c) for c in concepts or [] if isinstance(c, str)}
+        if wanted:
+            pool = [c for c in pool if c["id"] in wanted]
+        if not pool:
+            raise QuestStoreError("No concept is open for a problem set yet." if not wanted else
+                                  "Those concepts aren't open for a problem set yet.", 409)
+        pool.sort(key=lambda c: (rank[st[c["id"]]], _strength(ev[c["id"]]) or 0))
+        picked = pool[:SET_CONCEPTS]
+        spec = {"complexity": complexity, "source": source}
+        a["job"] = {"kind": "practice", "error": "", "ts": time.time(), "pid": os.getpid(),
+                    "set": spec, "concepts": [c["id"] for c in picked], "tries": tries}
+        _write(a)
+    return a, picked, spec
 
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'`\])]+")
@@ -1290,10 +1654,14 @@ def _clean_sources(raw, seen: set) -> list[dict]:
     return out[:MAX_SOURCES]
 
 
-def apply_practice(aid: str, data: dict, concept_ids: list[str], seen: set | None = None) -> dict:
+def apply_practice(aid: str, data: dict, concept_ids: list[str], seen: set | None = None,
+                   pset: dict | None = None) -> dict:
     """A model problem set → an open practice run. Each problem must target at
     least one picked concept and carry a solution (kept server-side). `seen` is
-    the URLs the research turned up; a problem's sources must be among them."""
+    the URLs the research turned up; a problem's sources must be among them.
+    `pset` ({complexity, source}) marks a requested problem set: it holds up to
+    SET_MAX problems at its complexity's levels, and a "find" set keeps only
+    problems adapted from a source the research actually turned up."""
     if not isinstance(data, dict):
         raise QuestStoreError("The problems weren't a JSON object.", 502)
     with quests._lock:
@@ -1302,7 +1670,8 @@ def apply_practice(aid: str, data: dict, concept_ids: list[str], seen: set | Non
         known = set(by_id)
         wanted = set(concept_ids)
         problems = []
-        for raw in (data.get("problems") or [])[:PRACTICE_MAX + 2]:
+        spec = COMPLEXITIES.get((pset or {}).get("complexity")) if pset else None
+        for raw in (data.get("problems") or [])[:(SET_MAX if spec else PRACTICE_MAX) + 2]:
             if not isinstance(raw, dict):
                 continue
             q = str(raw.get("q") or raw.get("problem") or "").strip()[:3000]
@@ -1314,22 +1683,34 @@ def apply_practice(aid: str, data: dict, concept_ids: list[str], seen: set | Non
             # The level the writer says it wrote at, else the rung the brief asked for.
             first = next(t for t in targets if t in wanted)
             level = _norm(raw.get("level"))
-            level = level if level in LEVELS else target_level(by_id[first])
+            if spec:
+                level = level if level in spec["levels"] else spec["levels"][0]
+            else:
+                level = level if level in LEVELS else target_level(by_id[first])
             ptype = _norm(raw.get("type"))
+            sources = _clean_sources(raw.get("sources"), seen or set())
+            if pset and pset.get("source") == "find" and not sources:
+                continue          # "found" with nothing found behind it
             problems.append({
                 "id": f"x_{uuid.uuid4().hex[:8]}", "concepts": targets, "q": q, "solution": sol,
                 "level": level, "type": ptype if ptype in PROBLEM_TYPES[level] else "",
                 "points": [_line(p, 300) for p in raw.get("points") or [] if isinstance(p, str) and p.strip()][:6],
                 "hints": [_line(h, 400) for h in raw.get("hints") or [] if isinstance(h, str) and h.strip()][:3],
-                "sources": _clean_sources(raw.get("sources"), seen or set()),
+                "sources": sources,
                 "hints_shown": 0, "attempt": "", "thinking": "", "confidence": None,
                 "attempted_at": None, "blank": False, "grade": "", "feedback": "", "graded_by": "",
                 "xp": False})
         if not problems:
+            if pset and pset.get("source") == "find":
+                raise QuestStoreError("Found no published problems to adapt. Try again, or have "
+                                      "the model write the set.", 502)
             raise QuestStoreError("The model wrote no usable problems.", 502)
-        a["practice_runs"] = ((a.get("practice_runs") or []) + [{
-            "id": f"r_{uuid.uuid4().hex[:8]}", "created": time.time(), "status": "open",
-            "concepts": list(concept_ids), "problems": problems}])[-MAX_RUNS:]
+        run = {"id": f"r_{uuid.uuid4().hex[:8]}", "created": time.time(), "status": "open",
+               "concepts": list(concept_ids), "problems": problems[:SET_MAX if spec else PRACTICE_MAX + 2]}
+        if pset:
+            run["set"] = {"complexity": pset.get("complexity") or "standard",
+                          "source": pset.get("source") or "make"}
+        a["practice_runs"] = ((a.get("practice_runs") or []) + [run])[-MAX_RUNS:]
         a["job"] = None
         _write(a)
     return a
@@ -1404,6 +1785,91 @@ def concept_lines(a: dict, states: dict | None = None, only_section: str = "") -
     return "\n".join(out)
 
 
+def learned_elsewhere(aid: str, limit: int = 60) -> str:
+    """What the learner already holds from their OTHER arcs (known or done
+    concepts, strongest first), so a probe or plan doesn't re-teach it."""
+    rows = []
+    with quests._lock:
+        for other in _all_ids():
+            if other == aid:
+                continue
+            try:
+                a = _read(other)
+            except QuestStoreError:
+                continue
+            for s, c, status in _held(a):
+                rows.append((s if s is not None else 50, f"- {c['title']}: {c['claim']} "
+                             f"(from \"{a.get('title')}\", {status}"
+                             + (f", strength {s}%" if s is not None else "") + ")"))
+    rows.sort(key=lambda r: -r[0])
+    return "\n".join(r[1] for r in rows[:limit])
+
+
+def _held(a: dict) -> list[tuple]:
+    """(strength or None, concept, "known" | "done") for every learn concept
+    the learner holds in this arc. Callers hold quests._lock."""
+    linked = _linked(a)
+    st = _statuses(a, _states(linked))
+    ev = _evidence(a, linked)
+    return [(_strength(ev[c["id"]]), c, st[c["id"]]) for c in a.get("concepts") or []
+            if st.get(c["id"]) in ("known", "done") and c.get("kind") == "learn"]
+
+
+BRIDGE_MIN = 4                # concepts held in each arc before a bridge project joins them
+BRIDGE_GAP = 7                # days between bridge projects
+
+
+def bridge_pair(quest_list: list[dict], now: float | None = None) -> dict | None:
+    """Two arcs to join in a bridge project, or None. Far transfer rarely
+    happens on its own; a task that needs ideas from two areas at once is the
+    "bridging" Perkins & Salomon (1992) found it takes. Offered when two
+    unqueued arcs each hold BRIDGE_MIN concepts, no bridge project is open,
+    and the last one is BRIDGE_GAP days old. Pairs not yet bridged go first,
+    then arcs touched most recently. {"arcs": [id, id], "titles": [t, t]}."""
+    now = time.time() if now is None else now
+    bridges = [q for q in quest_list if q.get("bridge")]
+    if any(q.get("status") in ("forging", "active", "error")
+           or now - (q.get("created") or 0) < BRIDGE_GAP * 86400 for q in bridges):
+        return None
+    done = {frozenset(q["bridge"]) for q in bridges}
+    ready = []
+    with quests._lock:
+        for aid in _all_ids():
+            try:
+                a = _read(aid)
+            except QuestStoreError:
+                continue
+            if a.get("status") != "queued" and len(_held(a)) >= BRIDGE_MIN:
+                ready.append(a)
+    ready.sort(key=lambda a: -(a.get("updated") or 0))
+    pairs = [(x, y) for i, x in enumerate(ready) for y in ready[i + 1:]]
+    pairs.sort(key=lambda p: frozenset((p[0]["id"], p[1]["id"])) in done)   # stable: recency kept
+    if not pairs:
+        return None
+    x, y = pairs[0]
+    return {"arcs": [x["id"], y["id"]], "titles": [x.get("title") or "", y.get("title") or ""]}
+
+
+def bridge_brief(ids: list[str]) -> str:
+    """The 'assignment' the normal forge turns into a bridge project."""
+    parts = ["This is a BRIDGE project: one hands-on task that cannot be done with either area "
+             "alone, because it needs ideas the user learned in two separate learning arcs at once. "
+             "Pick a task that runs on a laptop in an afternoon and produces something real (code "
+             "that runs, a measurement, a plot, a working model)."]
+    with quests._lock:
+        for aid in ids:
+            a = _read(aid)
+            held = sorted(_held(a), key=lambda r: -(r[0] if r[0] is not None else 50))[:15]
+            parts.append(f"From \"{a.get('title')}\" (goal: {_line(a.get('goal'), 300)}), the user holds:\n"
+                         + "\n".join(f"- {c['title']}: {c['claim']}" for _, c, _ in held))
+    parts.append("Build it from 3-4 DO stages of 15-25 minutes, each ending in an artifact. Make the "
+                 "FIRST stage a short design decision: name which idea from each area the task depends "
+                 "on, sketch two ways to do it, pick one, and say why. Make the LAST stage a written "
+                 "explanation, from memory, of where each area's idea showed up in the result and what "
+                 "would break without it. Use only ideas listed above: teach nothing new.")
+    return "\n\n".join(parts)
+
+
 def section_lines(a: dict) -> str:
     return "\n".join(f"- {s['id']}: {s['title']}" + (f" — {s['why']}" if s.get("why") else "")
                      for s in a.get("sections") or [])
@@ -1455,12 +1921,45 @@ def quest_brief(a: dict, picked: list[dict]) -> str:
     if a.get("edge"):
         parts.append("Where the user's understanding stopped when probed: " + a["edge"])
     if not project:
+        # Expertise reversal (Kalyuga et al. 2003; Sweller's worked-example
+        # effect): novices learn a new procedure faster from a worked example
+        # and a faded problem, while learners who already hold the area do
+        # better attempting first. A section nothing has been learned in yet
+        # is new ground.
+        sec = picked[0].get("section", "")
+        started = any(st[c["id"]] in ("known", "done") for c in a.get("concepts") or []
+                      if c.get("section", "") == sec)
+        if not started:
+            parts.append("This is the first quest in an area the user hasn't learned anything in yet. "
+                         "For each concept that is a procedure (a computation, derivation, algorithm or "
+                         "proof technique), set \"first\": \"example\" so its stage opens with a worked "
+                         "example and then a faded problem. Concepts that are a single idea stay attempt-first.")
+        else:
+            parts.append("The user has already learned earlier concepts in this area: keep stages "
+                         "attempt-first (\"first\": \"attempt\") unless a concept introduces a genuinely "
+                         "new multi-step procedure.")
+        # Integration across arcs: explaining how a new idea relates to one held
+        # from elsewhere is elaborative interrogation / self-explanation
+        # (Dunlosky et al. 2013, moderate utility), and it is what turns separate
+        # arcs into one connected picture of the stack.
+        held = learned_elsewhere(a["id"], limit=25)
+        if held:
+            parts.append("Concepts the user already holds from their other learning arcs:\n" + held
+                         + "\nIf one of them genuinely connects to a concept in this quest (the same "
+                         "mechanism at another layer of the stack, a cause and its effect, or a tool built "
+                         "on it), make ONE of that concept stage's checkpoints ask the user to explain the "
+                         "connection in their own words, naming both concepts. Leave it out when nothing "
+                         "connects: a forced link teaches nothing.")
         parts.append("Make one LEARN stage per concept (two only if a concept is too big for 25 "
                      "minutes) and set its \"concept\" to the concept id in brackets. Each stage's "
                      "predict question asks the user to guess the concept's next step from what they "
                      "already know; its recall prompts check the claim itself and one use of it, and "
                      "when the concept builds on another, one more contrasts the two (how they differ, "
-                     "or when each one applies). No submission or busywork stages.")
+                     "or when each one applies). When a concept is a structure or a flow (a pipeline, "
+                     "a memory hierarchy, a protocol exchange, a network or model architecture, a data "
+                     "structure in memory), make one of its checkpoints drawing it from memory and "
+                     "labelling the parts, then checking the drawing against the source (learning by "
+                     "drawing, Fiorella & Mayer 2016). No submission or busywork stages.")
     return "\n\n".join(parts)
 
 
@@ -1496,4 +1995,39 @@ def practice_brief(a: dict, picked: list[dict]) -> str:
     if recent:
         lines.append("Problems already used on these (write different ones: new setting, numbers, "
                      "and wording):\n" + "\n".join(f"- {q[:300]}" for q in recent[-8:]))
+    return "\n\n".join(lines)
+
+
+def problem_set_brief(a: dict, picked: list[dict], pset: dict) -> str:
+    """What the problem-set writer sees: the complexity and source asked for,
+    the concepts (with where each stands), and recent problems to avoid."""
+    spec = COMPLEXITIES[pset["complexity"]]
+    by_id = {c["id"]: c for c in a.get("concepts") or []}
+    linked = _linked(a)
+    st = _statuses(a, _states(linked))
+    ev = _evidence(a, linked)
+    lo, hi = spec["minutes"]
+    lines = [f"Learning goal: {a.get('goal')}",
+             f"Complexity: {pset['complexity']}: about {spec['count']} problems, each {lo}-{hi} minutes, "
+             f"at levels {', '.join(spec['levels'])} (types: "
+             + "; ".join(f"{lv}: {', '.join(PROBLEM_TYPES[lv])}" for lv in spec["levels"]) + ").",
+             "Source: " + ("FIND existing published problem sets and adapt them (every problem cites "
+                           "the page it came from)." if pset["source"] == "find" else
+                           "WRITE the problems yourself (cite pages only if your research opened them)."),
+             "Concepts the set covers:"]
+    where = {"active": "being learned now, in a quest", "ready": "next up, not started",
+             "done": "learned", "known": "already known"}
+    for c in picked:
+        prem = [by_id[p]["title"] for p in c["premises"] if p in by_id]
+        s = _strength(ev[c["id"]])
+        lines.append(f"- {c['id']}: {c['title']} — {c['claim']}"
+                     + (" (a hands-on project)" if c.get("kind") == "do" else "")
+                     + f"\n  status: {where.get(st.get(c['id']), st.get(c['id']))}"
+                     + (f"; strength {s}% over {len(ev[c['id']])} graded attempts" if s is not None else "")
+                     + (f"\n  builds on: {'; '.join(prem)}" if prem else ""))
+    recent = [x["q"] for r in (a.get("practice_runs") or [])[-4:] for x in r.get("problems") or []
+              if set(x.get("concepts") or []) & {c["id"] for c in picked}]
+    if recent:
+        lines.append("Problems already used on these (write or pick different ones):\n"
+                     + "\n".join(f"- {q[:300]}" for q in recent[-8:]))
     return "\n\n".join(lines)

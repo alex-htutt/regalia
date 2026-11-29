@@ -31,19 +31,37 @@ class DispatchError(Exception):
         self.status = status
 
 
-def model_catalog() -> dict:
+# Anthropic API model ids offered in the Smart-tier pickers (chat + agents),
+# after whatever Settings configures. Update when Anthropic ships new models.
+ANTHROPIC_API_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+
+
+def _claude_catalog_entry(status: dict, refresh: bool = False, wait: bool = False) -> dict:
+    """Claude tier models = the aliases a probe proved this plan can run. Until
+    the first probe finishes, offer every candidate so pickers aren't empty."""
+    probe = router.claude_cli_models(refresh=refresh, wait=wait)
+    if probe["state"] == "checked":
+        models = probe["models"]
+    else:
+        models = [m for m in router.CLAUDE_MODEL_CANDIDATES if m]
+    return {**status, "models": models, "models_state": probe["state"],
+            "default_ok": probe["default_ok"], "rejected": probe["rejected"]}
+
+
+def model_catalog(refresh: bool = False) -> dict:
     status = router.status()
     ollama = router.list_ollama_models()
     entries = {
         "fast": {**status["fast"], "models": ollama or [status["fast"]["model"]]},
-        "smart": {**status["smart"], "models": [status["smart"]["model"]]},
+        "smart": {**status["smart"], "models": list(dict.fromkeys(
+            [status["smart"]["model"], *ANTHROPIC_API_MODELS]))},
         "openai": {**status["openai"], "models": [status["openai"]["model"]]},
         "gemini": {**status["gemini"], "models": router.gemini_model_choices()},
         "vertex": {**status["vertex"], "models": [status["vertex"]["model"]]},
         "chatgpt": {**status["chatgpt"], "models": router.chatgpt_model_choices()},
         "google": {**status["google"], "models": [status["google"]["model"]]
                    if "default" not in status["google"]["model"].lower() else []},
-        "claude": {**status["claude"], "models": ["haiku", "sonnet", "opus"]},
+        "claude": _claude_catalog_entry(status["claude"], refresh=refresh, wait=refresh),
     }
     return {"tiers": entries, "priorities": list(dispatches.PRIORITIES)}
 

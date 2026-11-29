@@ -142,6 +142,11 @@ TIER_NAMES = {3: "critical", 2: "high", 1: "low", 0: "routine"}
 # Routine by user rule: hidden from the panel even when the keyword heuristic
 # would have shown them (e.g. "invoice" is a heuristic keyword).
 HIDDEN_REASONS = {"billing", "linkedin network"}
+# Extra output of the local classifier, not a Jev question: your important /
+# not-important verdicts (mail_dataset.feedback), generalized. It sits at 0.5
+# (no opinion) on mail unlike anything you've marked; the panel acts on it only
+# past YES / NO.
+LEARNED_KEY = "important"
 
 
 class JevError(Exception):

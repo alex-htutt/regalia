@@ -1,0 +1,112 @@
+{
+  "name": "regalia",
+  "displayName": "Regalia Quests & Arcs",
+  "description": "Start a project from a quest and keep its next step beside your code.",
+  "publisher": "regalia",
+  "version": "0.2.0",
+  "license": "MIT",
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Other"],
+  "main": "./extension.js",
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished", "onWebviewPanel:regalia.home", "onUri", "onTerminalProfile:regalia.claude"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false } },
+  "contributes": {
+    "configurationDefaults": { "workbench.startupEditor": "none", "files.autoSave": "afterDelay", "window.controlsStyle": "custom" },
+    "configuration": {
+      "title": "Regalia",
+      "properties": {
+        "regalia.home.showOnStartup": {
+          "type": "boolean", "default": true, "scope": "application",
+          "description": "Show Regalia Home when starting without restored editors and workbench.startupEditor is set to none. Recent and pinned projects remain available while the dashboard is offline."
+        },
+        "regalia.dashboardUrl": {
+          "type": "string", "default": "http://127.0.0.1:5000", "scope": "application",
+          "description": "Preferred dashboard address. Regalia automatically finds local dashboards and follows the same vault when its port changes. Connect Dashboard lists running instances or accepts a manual address."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [{ "id": "regalia", "title": "Regalia", "icon": "media/regalia.svg" }],
+      "secondarySidebar": [{ "id": "regalia-chat", "title": "Regalia Chat", "icon": "media/regalia.svg" }]
+    },
+    "views": {
+      "regalia": [{ "id": "regalia.quests", "name": "Quests" }, { "id": "regalia.arcs", "name": "Arcs" }, { "id": "regalia.dispatches", "name": "Dispatches", "visibility": "collapsed" }],
+      "regalia-chat": [{ "type": "webview", "id": "regalia.chat", "name": "Chat" }]
+    },
+    "terminal": { "profiles": [{ "id": "regalia.claude", "title": "Claude (Regalia)", "icon": "sparkle" }] },
+    "viewsWelcome": [
+      { "view": "regalia.quests", "contents": "Start with one small step.\n[New Quest](command:regalia.newQuest)\n[Connect Dashboard](command:regalia.connect)" },
+      { "view": "regalia.arcs", "contents": "Build toward a longer goal.\n[New Arc](command:regalia.newArc)" }
+    ],
+    "commands": [
+      { "command": "regalia.openHome", "title": "Regalia: Open Home", "icon": "$(home)" },
+      { "command": "regalia.pinProject", "title": "Regalia: Pin Current Project", "icon": "$(pin)" },
+      { "command": "regalia.openQuest", "title": "Regalia: Open Quest" },
+      { "command": "regalia.openArc", "title": "Regalia: Open Arc" },
+      { "command": "regalia.refresh", "title": "Regalia: Refresh", "icon": "$(refresh)" },
+      { "command": "regalia.connect", "title": "Regalia: Connect Dashboard", "icon": "$(plug)" },
+      { "command": "regalia.newQuest", "title": "Regalia: New Quest", "icon": "$(add)" },
+      { "command": "regalia.newArc", "title": "Regalia: New Arc", "icon": "$(add)" },
+      { "command": "regalia.openProject", "title": "Regalia: Open Quest Project", "icon": "$(folder-opened)" },
+      { "command": "regalia.linkFolder", "title": "Regalia: Link Existing Folder", "icon": "$(link)" },
+      { "command": "regalia.startStage", "title": "Regalia: Start Stage", "icon": "$(play)" },
+      { "command": "regalia.finishStage", "title": "Regalia: Verify and Finish Stage", "icon": "$(check)" },
+      { "command": "regalia.recall", "title": "Regalia: Recall Check", "icon": "$(question)" },
+      { "command": "regalia.arcActions", "title": "Regalia: Arc Actions", "icon": "$(list-tree)" },
+      { "command": "regalia.nextQuest", "title": "Regalia: Forge Next Quest", "icon": "$(wand)" },
+      { "command": "regalia.openDashboard", "title": "Regalia: Open Dashboard", "icon": "$(link-external)" },
+      { "command": "regalia.showCurrent", "title": "Regalia: Show Current Quest" },
+      { "command": "regalia.runChecks", "title": "Regalia: Run Checks", "icon": "$(beaker)" },
+      { "command": "regalia.setupProject", "title": "Regalia: Set Up Project" },
+      { "command": "regalia.newProject", "title": "Regalia: New Project" },
+      { "command": "regalia.openClaude", "title": "Regalia: Open Claude Terminal", "icon": "$(sparkle)" },
+      { "command": "regalia.openChat", "title": "Regalia: Open Chat", "icon": "$(comment-discussion)" },
+      { "command": "regalia.chatCommands", "title": "Regalia: Chat Commands…", "icon": "$(symbol-event)" },
+      { "command": "regalia.askSelection", "title": "Regalia: Ask About Selection" },
+      { "command": "regalia.askError", "title": "Regalia: Ask About This Error" },
+      { "command": "regalia.refreshDispatches", "title": "Regalia: Refresh Dispatches", "icon": "$(refresh)" },
+      { "command": "regalia.launchDispatch", "title": "Regalia: Approve and Launch Dispatch", "icon": "$(play)" },
+      { "command": "regalia.reviewDispatch", "title": "Regalia: Review Dispatch Changes", "icon": "$(diff)" },
+      { "command": "regalia.applyDispatch", "title": "Regalia: Apply Dispatch Changes", "icon": "$(check)" },
+      { "command": "regalia.discardDispatch", "title": "Regalia: Discard Dispatch Changes", "icon": "$(discard)" }
+    ],
+    "menus": {
+      "menubar/help": [{ "command": "regalia.openHome", "group": "1_welcome@1" }],
+      "view/title": [
+        { "command": "regalia.openHome", "when": "view == regalia.quests || view == regalia.arcs", "group": "navigation@0" },
+        { "command": "regalia.refresh", "when": "view == regalia.quests || view == regalia.arcs", "group": "navigation@1" },
+        { "command": "regalia.newQuest", "when": "view == regalia.quests", "group": "navigation@2" },
+        { "command": "regalia.newArc", "when": "view == regalia.arcs", "group": "navigation@2" },
+        { "command": "regalia.connect", "when": "view == regalia.quests", "group": "connection" },
+        { "command": "regalia.refreshDispatches", "when": "view == regalia.dispatches", "group": "navigation@1" },
+        { "command": "regalia.chatCommands", "when": "view == regalia.chat", "group": "navigation@1" },
+        { "command": "regalia.openClaude", "when": "view == regalia.quests", "group": "navigation@3" }
+      ],
+      "editor/context": [
+        { "command": "regalia.askSelection", "when": "editorHasSelection", "group": "regalia@1" },
+        { "command": "regalia.askError", "group": "regalia@2" }
+      ],
+      "commandPalette": [
+        { "command": "regalia.launchDispatch", "when": "false" },
+        { "command": "regalia.reviewDispatch", "when": "false" },
+        { "command": "regalia.applyDispatch", "when": "false" },
+        { "command": "regalia.discardDispatch", "when": "false" }
+      ],
+      "view/item/context": [
+        { "command": "regalia.runChecks", "when": "viewItem == stage", "group": "inline@3" },
+        { "command": "regalia.launchDispatch", "when": "viewItem == dispatch-ready", "group": "inline@1" },
+        { "command": "regalia.reviewDispatch", "when": "viewItem == dispatch-awaiting_apply", "group": "inline@1" },
+        { "command": "regalia.applyDispatch", "when": "viewItem == dispatch-awaiting_apply", "group": "inline@2" },
+        { "command": "regalia.discardDispatch", "when": "viewItem == dispatch-awaiting_apply", "group": "inline@3" },
+        { "command": "regalia.openProject", "when": "viewItem == quest", "group": "inline@1" },
+        { "command": "regalia.linkFolder", "when": "viewItem == quest", "group": "project" },
+        { "command": "regalia.startStage", "when": "viewItem == stage", "group": "inline@1" },
+        { "command": "regalia.finishStage", "when": "viewItem == stage", "group": "inline@2" },
+        { "command": "regalia.recall", "when": "viewItem == stage", "group": "learning" },
+        { "command": "regalia.arcActions", "when": "viewItem == arc", "group": "inline@1" },
+        { "command": "regalia.nextQuest", "when": "viewItem == arc", "group": "inline@2" }
+      ]
+    }
+  }
+}

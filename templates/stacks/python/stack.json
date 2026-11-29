@@ -1,0 +1,35 @@
+{
+  "name": "Python",
+  "description": "Python 3 with a .venv virtual environment and pytest.",
+  "checks": [
+    {
+      "id": "tests",
+      "name": "pytest",
+      "cmd": {
+        "win32": ".venv\\Scripts\\python -m pytest -q",
+        "default": ".venv/bin/python -m pytest -q"
+      },
+      "timeout": 300
+    }
+  ],
+  "install": [
+    {
+      "name": "Create .venv",
+      "cmd": {
+        "win32": "py -3 -m venv .venv",
+        "default": "python3 -m venv .venv"
+      }
+    },
+    {
+      "name": "Install requirements",
+      "cmd": {
+        "win32": ".venv\\Scripts\\python -m pip install -r requirements.txt",
+        "default": ".venv/bin/python -m pip install -r requirements.txt"
+      }
+    }
+  ],
+  "extensions": [
+    "ms-python.python",
+    "Anthropic.claude-code"
+  ]
+}

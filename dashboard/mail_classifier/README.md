@@ -13,6 +13,10 @@ depends on torch.
 - **Model:** frozen `BAAI/bge-base-en-v1.5` embeddings (cached in
   `artifacts/embeddings/`), plus an MLP head trained on Jev's probabilities as soft
   targets.
+- **Your verdicts:** a learned `important` output trains on the important/not-important
+  marks from the dashboard (`mail_dataset` `feedback` table). It is anchored to 0.5 on
+  Jev's examples, so it only takes a side near mail like what you marked. Marking mail
+  retrains in the background (`mail_refresh.schedule_retrain`).
 - **Output:** `predict` writes `label_source="local"` labels next to Jev's.
 - **Metrics:** these measure agreement with Jev, not ground truth. Keep the `test`
   split for final checks.

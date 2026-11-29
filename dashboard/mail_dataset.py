@@ -10,6 +10,8 @@ OAuth tokens are never stored.
     save_label(training_id, source, rubric, model, answers, input_tokens, fingerprint)
     labels_for(account_id, provider_ids, source, rubric) -> {provider_id: answers}
     stats(source, rubric)                -> counts
+    set_feedback(account_id, msg_id, important|None, surface)  # your verdict
+    feedback_for(account_id, provider_ids) -> {provider_id: important}
 
 Identity follows the plan: `training_id` (UUID, permanent) + `review_number`
 (M00042, readable) + the unique source locator (mailbox, provider, provider id).
@@ -89,6 +91,12 @@ def _init(con) -> None:
             input_fingerprint TEXT,
             labeled_at TEXT NOT NULL,
             PRIMARY KEY (training_id, label_source, rubric_version)
+        );
+        CREATE TABLE IF NOT EXISTS feedback (
+            training_id TEXT PRIMARY KEY REFERENCES messages(training_id),
+            important INTEGER NOT NULL,
+            surface TEXT,
+            marked_at TEXT NOT NULL
         );
     """)
 
@@ -273,6 +281,62 @@ def count_unscored() -> int:
                    SELECT 1 FROM labels l
                    WHERE l.training_id = m.training_id AND l.label_source = ?)""",
             (LOCAL_SOURCE,)).fetchone()[0]
+
+
+# ── Your verdicts (important / not important) ────────────────────────────────
+# Human feedback from the panel and the Inbox. Kept apart from model labels:
+# the panel obeys it at once, and the local classifier trains on it.
+
+def _training_id(con, account_id: str, msg_id: str) -> str | None:
+    row = con.execute("SELECT training_id FROM messages WHERE mailbox_id = ? "
+                      "AND provider_message_id = ?", (account_id, msg_id)).fetchone()
+    return row[0] if row else None
+
+
+def ensure_message(account_id: str, msg_id: str) -> str:
+    """training_id of a message, snapshotting it first if it isn't stored yet."""
+    with _db() as con:
+        _init(con)
+        tid = _training_id(con, account_id, msg_id)
+    if tid:
+        return tid
+    provider = next((a["provider"] for a in mailbox.list_accounts()
+                     if a["id"] == account_id), "")
+    if not provider:
+        raise mailbox.MailboxError(f"No connected account '{account_id}'.", 404)
+    res = mailbox.read_messages(account_id, [msg_id], workers=1)[0]
+    if isinstance(res, mailbox.MailboxError):
+        raise res
+    with _db() as con:
+        _insert(con, account_id, provider, res)
+        return _training_id(con, account_id, msg_id)
+
+
+def set_feedback(account_id: str, msg_id: str, important: bool | None,
+                 surface: str = "") -> None:
+    """Record (True/False) or clear (None) your verdict on one message."""
+    tid = ensure_message(account_id, msg_id)
+    with _db() as con:
+        if important is None:
+            con.execute("DELETE FROM feedback WHERE training_id = ?", (tid,))
+        else:
+            con.execute("INSERT OR REPLACE INTO feedback VALUES (?,?,?,?)",
+                        (tid, int(bool(important)), surface[:20], _now()))
+
+
+def feedback_for(account_id: str, provider_ids: list[str]) -> dict[str, bool]:
+    """{provider_message_id: important} for whichever of these ids you marked."""
+    if not provider_ids or not DB_PATH.is_file():
+        return {}
+    marks = ",".join("?" * len(provider_ids))
+    with _db() as con:
+        _init(con)
+        rows = con.execute(
+            f"""SELECT m.provider_message_id, f.important FROM messages m
+                JOIN feedback f ON f.training_id = m.training_id
+                WHERE m.mailbox_id = ? AND m.provider_message_id IN ({marks})""",
+            (account_id, *provider_ids))
+        return {r[0]: bool(r[1]) for r in rows}
 
 
 def spent_tokens(label_source: str) -> int:

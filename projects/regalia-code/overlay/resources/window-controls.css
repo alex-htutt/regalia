@@ -1,0 +1,35 @@
+/* Regalia: quiet, theme-aware window controls. Native actions stay in TitlebarPart. */
+.monaco-workbench:not(.web):not(.mac) .part.titlebar .window-controls-container > .window-icon {
+	border: 0;
+	padding: 0;
+	background: transparent;
+	cursor: pointer;
+	-webkit-app-region: no-drag;
+}
+.monaco-workbench:not(.web):not(.mac) .part.titlebar .window-controls-container > .window-icon:hover {
+	background: var(--vscode-toolbar-hoverBackground);
+	color: var(--vscode-titleBar-activeForeground);
+}
+.monaco-workbench:not(.web):not(.mac) .part.titlebar .window-controls-container > .window-icon:focus-visible {
+	outline: 1px solid var(--vscode-focusBorder);
+	outline-offset: -4px;
+}
+.monaco-workbench:not(.web):not(.mac) .part.titlebar .window-controls-container > .window-icon::before {
+	content: '';
+	width: 16px;
+	height: 16px;
+	background: currentColor;
+	mask: var(--regalia-control-icon) center / 16px 16px no-repeat;
+}
+.monaco-workbench:not(.web):not(.mac) .part.titlebar .window-minimize {
+	--regalia-control-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8h8' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+.monaco-workbench:not(.web):not(.mac) .part.titlebar .window-max-restore.codicon-chrome-maximize {
+	--regalia-control-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3 6V3h3m4 0h3v3m0 4v3h-3m-4 0H3v-3' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.monaco-workbench:not(.web):not(.mac) .part.titlebar .window-max-restore.codicon-chrome-restore {
+	--regalia-control-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M6 3h7v7M3 6h7v7H3z' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+.monaco-workbench:not(.web):not(.mac) .part.titlebar .window-close {
+	--regalia-control-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m4 4 8 8m0-8-8 8' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round'/%3E%3C/svg%3E");
+}

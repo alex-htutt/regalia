@@ -2184,6 +2184,124 @@ def _claude_absolute_rule(tool: str, directory: str) -> str:
     return f"{tool}(/{normalized.rstrip('/')}/**)"
 
 
+def _claude_edit_chat_tools(attachment_dir=None) -> tuple[list[str], list[str]]:
+    """Built-ins and pre-approvals for an Edit-mode chat turn on the claude tier.
+
+    Edit mode is the chat's "act on my machine" switch, so it grants the file
+    tools plus the shell (Bash; PowerShell too on Windows, where the CLI ships
+    it). Shells are pre-approved outright because `dontAsk` has no terminal to
+    answer a prompt. Plain and attachment-only chats stay shell-free.
+    """
+    shells = ["Bash", "PowerShell"] if os.name == "nt" else ["Bash"]
+    builtins = ["Read", "Edit", "Write", "Glob", "Grep"] + shells
+    allowed = ["Read(./**)", "Edit(./**)"] + shells
+    if attachment_dir:
+        allowed.append(_claude_absolute_rule("Read", attachment_dir))
+    return builtins, allowed
+
+
+# ── Claude CLI model detection ───────────────────────────────────────────────
+# The CLI has no "list models" command, so validity is found by asking: one
+# one-word call per candidate. A model the plan can't run (no access, or out of
+# usage credits) is refused before inference in ~1s and costs nothing; a valid
+# one costs a single tiny reply. Results are cached per executable so pickers
+# don't re-probe on every page load. "" is the plan default (no --model).
+CLAUDE_MODEL_CANDIDATES = ("", "opus", "sonnet", "haiku", "fable")
+_CLAUDE_MODELS_TTL = 6 * 3600
+_CLAUDE_MODELS_LOCK = threading.Lock()
+_CLAUDE_MODELS = {"exe": None, "state": "unchecked", "checked_at": None,
+                  "results": {}, "thread": None}
+
+
+def _claude_env() -> dict:
+    """Subprocess env for the Claude CLI: plan (OAuth) billing only, no memory."""
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+    }
+    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    return env
+
+
+def _claude_probe(exe: str, model: str) -> dict:
+    """Run one tiny prompt on `model`; return {"ok": bool, "reason": str}."""
+    cmd = [exe, "-p", "--output-format", "json",
+           "--system-prompt", "Reply with the single word ok."]
+    cmd += _claude_automation_flags([], [])
+    if model:
+        cmd += ["--model", model]
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            cmd, input="ping", capture_output=True, text=True, encoding="utf-8",
+            timeout=90, env=_claude_env(), cwd=CLAUDE_CLI_CWD, creationflags=creationflags,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "reason": f"probe failed: {e.__class__.__name__}"}
+    try:
+        data = json.loads(proc.stdout)
+    except (json.JSONDecodeError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        return {"ok": False, "reason": (proc.stderr or proc.stdout or "no response").strip()[:200]}
+    if data.get("is_error") or proc.returncode != 0:
+        return {"ok": False, "reason": str(data.get("result") or data.get("subtype") or "error")[:200]}
+    return {"ok": True, "reason": ""}
+
+
+def _claude_probe_all(exe: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(CLAUDE_MODEL_CANDIDATES)) as pool:
+        results = dict(zip(CLAUDE_MODEL_CANDIDATES,
+                           pool.map(lambda m: _claude_probe(exe, m), CLAUDE_MODEL_CANDIDATES)))
+    with _CLAUDE_MODELS_LOCK:
+        if _CLAUDE_MODELS["exe"] == exe:
+            _CLAUDE_MODELS.update(state="checked", checked_at=time.time(), results=results)
+
+
+def claude_cli_models(refresh: bool = False, wait: bool = False) -> dict:
+    """Which Claude CLI models this plan can run right now.
+
+    Returns {"state": "unchecked"|"checking"|"checked"|"not_installed",
+    "models": [valid aliases, plan default excluded], "default_ok": bool|None,
+    "rejected": {model: reason}, "checked_at"}. A stale or missing cache starts
+    a background probe; `wait` blocks until it finishes (Settings → Re-check).
+    """
+    exe = _claude_cli_path()
+    if exe is None:
+        return {"state": "not_installed", "models": [], "default_ok": None,
+                "rejected": {}, "checked_at": None}
+    with _CLAUDE_MODELS_LOCK:
+        st = _CLAUDE_MODELS
+        if st["exe"] != exe:
+            st.update(exe=exe, state="unchecked", checked_at=None, results={}, thread=None)
+        stale = not st["checked_at"] or time.time() - st["checked_at"] > _CLAUDE_MODELS_TTL
+        running = st["thread"] is not None and st["thread"].is_alive()
+        if (refresh or stale) and not running:
+            st["thread"] = threading.Thread(target=_claude_probe_all, args=(exe,), daemon=True)
+            st["thread"].start()
+            running = True
+            if st["state"] != "checked":
+                st["state"] = "checking"
+        thread = st["thread"]
+    if wait and running and thread is not None:
+        thread.join(timeout=120)
+    with _CLAUDE_MODELS_LOCK:
+        st = _CLAUDE_MODELS
+        results = dict(st["results"])
+        state = st["state"]
+        if st["thread"] is not None and st["thread"].is_alive() and state != "checked":
+            state = "checking"
+        checked_at = st["checked_at"]
+    return {
+        "state": state,
+        "models": [m for m in CLAUDE_MODEL_CANDIDATES if m and results.get(m, {}).get("ok")],
+        "default_ok": results[""]["ok"] if "" in results else None,
+        "rejected": {m or "plan default": r["reason"] for m, r in results.items() if not r["ok"]},
+        "checked_at": checked_at,
+    }
+
+
 def primary_model(usage, fallback: str = "") -> str:
     """Pick the model that actually answered out of a CLI `modelUsage` map.
 
@@ -2229,10 +2347,9 @@ def _claude_code_chat_inner(messages, system, max_tokens, model, attachments=Non
     non-interactively only when files are attached.
 
     allow_write ("Edit mode") additionally grants the file-editing tools (Edit,
-    Write) plus navigation (Glob, Grep) and switches the CLI to acceptEdits so it
-    never blocks on a permission prompt — there's no terminal to answer one. Bash
-    is deliberately never allowed: this tier edits files, it does not run commands.
-    File access stays confined to the vault working dir (cwd=CLAUDE_CLI_CWD).
+    Write), navigation (Glob, Grep) and the shell (see _claude_edit_chat_tools),
+    all pre-approved so it never blocks on a permission prompt — there's no
+    terminal to answer one. The working dir is the vault (cwd=CLAUDE_CLI_CWD).
     """
     exe = _claude_cli_path()
     if exe is None:
@@ -2254,13 +2371,11 @@ def _claude_code_chat_inner(messages, system, max_tokens, model, attachments=Non
         raise RouterError("Nothing to send to Claude.", 400)
 
     cmd = [exe, "-p", "--output-format", "json"]
-    # Exact available + pre-approved built-ins. Never expose Bash, Agent, Web,
-    # skills, plugins, hooks, ambient MCP servers, or connected external roots.
+    # Exact available + pre-approved built-ins. Never expose Agent, Web, skills,
+    # plugins, hooks, ambient MCP servers, or connected external roots; the
+    # shell only rides with Edit mode.
     if allow_write:
-        builtin_tools = ["Read", "Edit", "Write", "Glob", "Grep"]
-        allowed_tools = ["Read(./**)", "Edit(./**)"]
-        if attachment_dir:
-            allowed_tools.append(_claude_absolute_rule("Read", attachment_dir))
+        builtin_tools, allowed_tools = _claude_edit_chat_tools(attachment_dir)
     elif attachments:
         builtin_tools = ["Read"]
         allowed_tools = ["Read(./**)"]
@@ -2280,11 +2395,7 @@ def _claude_code_chat_inner(messages, system, max_tokens, model, attachments=Non
 
     # Force subscription (OAuth) auth: if an API key is in the environment the CLI
     # would bill it as API usage instead of the plan, defeating this tier's point.
-    env = {
-        k: v for k, v in os.environ.items()
-        if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
-    }
-    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    env = _claude_env()
 
     # On Windows the child console app would flash up its own terminal window;
     # CREATE_NO_WINDOW suppresses it. The flag only exists on Windows, so guard it.
@@ -2311,16 +2422,20 @@ def _claude_code_chat_inner(messages, system, max_tokens, model, attachments=Non
     finally:
         _unlink_quietly(sys_file)
 
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise RouterError(f"The Claude CLI failed: {detail or 'unknown error'}", 502)
-
+    # Parse before checking the exit code: an API-side failure (e.g. out of
+    # usage credits, 429) exits 1 with a JSON result whose `result` field is the
+    # human-readable reason. Dumping raw stdout buried it in usage metadata.
     try:
         data = json.loads(proc.stdout)
     except (json.JSONDecodeError, ValueError):
+        data = None
+    if not isinstance(data, dict):
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RouterError(f"The Claude CLI failed: {detail or 'unknown error'}", 502)
         raise RouterError("Couldn't parse the Claude CLI response.", 502)
 
-    if data.get("is_error"):
+    if data.get("is_error") or proc.returncode != 0:
         why = data.get("result") or data.get("subtype") or "unknown error"
         raise RouterError(f"The Claude CLI returned an error: {why}", 502)
 
@@ -2377,10 +2492,7 @@ def _claude_code_chat_stream_inner(messages, system, model, attachments,
         raise RouterError("Nothing to send to Claude.", 400)
 
     if allow_write:
-        builtins = ["Read", "Edit", "Write", "Glob", "Grep"]
-        allowed = ["Read(./**)", "Edit(./**)"]
-        if attachment_dir:
-            allowed.append(_claude_absolute_rule("Read", attachment_dir))
+        builtins, allowed = _claude_edit_chat_tools(attachment_dir)
     elif research:
         # Read-only research: the vault stays the cwd (attachments ride along as
         # an extra read-only dir) so the model can open notes *and* the files.

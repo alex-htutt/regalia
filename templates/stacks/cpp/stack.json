@@ -1,0 +1,26 @@
+{
+  "name": "C++",
+  "description": "C++20 with g++ (MinGW on Windows, statically linked runtime).",
+  "checks": [
+    {
+      "id": "build",
+      "name": "g++ build",
+      "cmd": "g++ -std=c++20 -Wall -Wextra -static-libstdc++ -static-libgcc -o build/main src/main.cpp",
+      "timeout": 180
+    },
+    {
+      "id": "run",
+      "name": "Run program",
+      "cmd": {
+        "win32": "build\\main.exe",
+        "default": "./build/main"
+      },
+      "timeout": 60
+    }
+  ],
+  "install": [],
+  "extensions": [
+    "llvm-vs-code-extensions.vscode-clangd",
+    "Anthropic.claude-code"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "Plain folder",
+  "description": "No language toolchain: notes, writing, or a stack you set up yourself.",
+  "checks": [],
+  "install": [],
+  "extensions": ["Anthropic.claude-code"]
+}

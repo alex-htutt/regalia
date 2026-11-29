@@ -234,6 +234,33 @@ def _strip_html(html: str) -> str:
     return text.strip()
 
 
+# Formatted mail for the reader. The page renders it in a sandboxed iframe with
+# no script permission and a CSP that blocks scripts, so this is a second line:
+# drop what could act (scripts, frames, forms, refresh/base redirects) and keep
+# the layout. Remote images stay in and load only when the message is opened.
+_ACTIVE_TAGS = re.compile(
+    r"(?is)<(script|iframe|frame|frameset|object|embed|applet|noscript)\b.*?</\1\s*>"
+    r"|<(script|iframe|frame|object|embed|applet|base|link)\b[^>]*>"
+    r"|<meta\b[^>]*http-equiv[^>]*>")
+_EVENT_ATTR = re.compile(r"""(?i)\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)""")
+_JS_URL = re.compile(r"""(?i)(href|src|action)\s*=\s*(["']?)\s*(javascript|vbscript):""")
+
+
+def sanitize_html(html: str) -> str:
+    html = _ACTIVE_TAGS.sub("", html or "")
+    html = _EVENT_ATTR.sub("", html)
+    html = _JS_URL.sub(r"\1=\2#blocked:", html)
+    return html[: cfg.HTML_MAX_CHARS]
+
+
+def _inline_cids(html: str, images: dict[str, str]) -> str:
+    """Sanitize (and cap), then swap cid:<id> references for their data: URIs."""
+    html = sanitize_html(html)
+    for cid, uri in images.items():
+        html = html.replace(f"cid:{cid}", uri)
+    return html
+
+
 # ── Gmail provider ────────────────────────────────────────────────────────────
 
 def _gmail_headers(payload: dict) -> dict:
@@ -281,12 +308,75 @@ def _gmail_body(payload: dict) -> str:
     return text
 
 
-def _gmail_read(acct, token, msg_id: str) -> dict:
+def _b64url_bytes(data: str) -> bytes:
+    try:
+        return base64.urlsafe_b64decode((data or "") + "=" * (-len(data or "") % 4))
+    except (ValueError, TypeError):
+        return b""
+
+
+def _part_charset(part: dict) -> str:
+    ctype = _gmail_headers(part).get("content-type", "")
+    m = re.search(r'charset="?([\w.:-]+)', ctype, re.I)
+    return m.group(1) if m else "utf-8"
+
+
+def _decode(raw: bytes, charset: str) -> str:
+    try:
+        return raw.decode(charset, "replace")
+    except LookupError:
+        return raw.decode("utf-8", "replace")
+
+
+def _gmail_parts(part: dict):
+    yield part
+    for sub in part.get("parts", []) or []:
+        yield from _gmail_parts(sub)
+
+
+def _gmail_rich(token: str, msg_id: str, payload: dict) -> dict:
+    """The text/html part with its cid: images inlined as data: URIs.
+
+    Only the reader asks for this (on open); listings, agents and the dataset
+    keep using the plain-text body.
+    """
+    html_part = next((p for p in _gmail_parts(payload)
+                      if p.get("mimeType", "") == "text/html"
+                      and (p.get("body") or {}).get("data")), None)
+    if html_part is None:
+        return {"html": ""}
+    html = _decode(_b64url_bytes(html_part["body"]["data"]), _part_charset(html_part))
+    inline, budget = {}, cfg.INLINE_IMAGE_MAX_BYTES
+    for p in _gmail_parts(payload):
+        cid = _gmail_headers(p).get("content-id", "").strip().strip("<>")
+        mime = p.get("mimeType", "")
+        if not cid or not mime.startswith("image/") or f"cid:{cid}" not in html:
+            continue
+        body = p.get("body") or {}
+        if body.get("size", 0) > budget:
+            continue
+        data = body.get("data")
+        if not data and body.get("attachmentId"):
+            try:
+                data = _api("GET", f"{cfg.GMAIL_API_BASE}/users/me/messages/{msg_id}"
+                            f"/attachments/{body['attachmentId']}", token).get("data", "")
+            except MailboxError:
+                continue
+        raw = _b64url_bytes(data or "")
+        if raw and len(raw) <= budget:
+            budget -= len(raw)
+            inline[cid] = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+    return {"html": _inline_cids(html, inline)}
+
+
+def _gmail_read(acct, token, msg_id: str, rich: bool = False) -> dict:
     msg = _api("GET", f"{cfg.GMAIL_API_BASE}/users/me/messages/{msg_id}?format=full", token)
     payload = msg.get("payload", {})
     h = _gmail_headers(payload)
     body = _gmail_body(payload) or msg.get("snippet", "")
+    extra = _gmail_rich(token, msg_id, payload) if rich else {}
     return {
+        **extra,
         "id": msg.get("id", msg_id),
         "thread_id": msg.get("threadId", ""),
         "from": h.get("from", ""),
@@ -387,11 +477,40 @@ def _graph_list(acct, token, query: str, limit: int) -> list[dict]:
     return [_graph_msg(m) for m in data.get("value", [])[:limit]]
 
 
-def _graph_read(acct, token, msg_id: str) -> dict:
+def _graph_rich(token: str, msg_id: str, m: dict) -> dict:
+    """The HTML body with inline (cid:) attachments as data: URIs."""
+    body = m.get("body", {}) or {}
+    if (body.get("contentType", "") or "").lower() != "html":
+        return {"html": ""}
+    html = body.get("content", "")
+    inline, budget = {}, cfg.INLINE_IMAGE_MAX_BYTES
+    if m.get("hasAttachments") or "cid:" in html:
+        try:
+            atts = _api("GET", f"{cfg.GRAPH_API_BASE}/me/messages/"
+                        f"{urllib.parse.quote(msg_id)}/attachments", token).get("value", [])
+        except MailboxError:
+            atts = []
+        for a in atts:
+            cid = (a.get("contentId") or "").strip("<>")
+            mime = a.get("contentType") or ""
+            data = a.get("contentBytes") or ""
+            size = len(data) * 3 // 4
+            if (a.get("isInline") and cid and mime.startswith("image/") and data
+                    and f"cid:{cid}" in html and size <= budget):
+                budget -= size
+                inline[cid] = f"data:{mime};base64,{data}"
+    return {"html": _inline_cids(html, inline)}
+
+
+def _graph_read(acct, token, msg_id: str, rich: bool = False) -> dict:
     params = urllib.parse.urlencode(
-        {"$select": "id,conversationId,subject,from,toRecipients,receivedDateTime,body,isRead"})
+        {"$select": "id,conversationId,subject,from,toRecipients,receivedDateTime,body,"
+                    "isRead,hasAttachments"})
     m = _api("GET", f"{cfg.GRAPH_API_BASE}/me/messages/{urllib.parse.quote(msg_id)}?{params}", token)
-    return _graph_msg(m, full=True)
+    out = _graph_msg(m, full=True)
+    if rich:
+        out.update(_graph_rich(token, msg_id, m))
+    return out
 
 
 def _graph_unread(acct, token) -> int:
@@ -467,13 +586,15 @@ def search_messages(account_id: str, query: str, limit: int = cfg.SEARCH_LIMIT) 
     return fetch_inbox(account_id, limit=limit, query=query)
 
 
-def read_message(account_id: str, msg_id: str) -> dict:
+def read_message(account_id: str, msg_id: str, rich: bool = False) -> dict:
+    """One full message. `rich` adds `html` (sanitized, inline images embedded)
+    for the reader; leave it off everywhere else — it can be megabytes."""
     if not (msg_id or "").strip():
         raise MailboxError("A message id is required.", 400)
     acct = _load_account(account_id)
     token = _token(acct)
     fn = _gmail_read if acct["provider"] == "gmail" else _graph_read
-    return fn(acct, token, msg_id)
+    return fn(acct, token, msg_id, rich=rich)
 
 
 # ── Bulk collection (mail dataset; never on page load) ───────────────────────
@@ -662,26 +783,43 @@ def important_messages() -> dict:
         ids = [m.get("id", "") for m in msgs]
         jev_labels = mail_dataset.labels_for(a["id"], ids, mail_jev.LABEL_SOURCE,
                                              mail_jev.RUBRIC_VERSION)
-        labeled = {**mail_dataset.local_labels_for(a["id"], ids, mail_jev.RUBRIC_VERSION),
-                   **jev_labels}
+        local_labels = mail_dataset.local_labels_for(a["id"], ids, mail_jev.RUBRIC_VERSION)
+        labeled = {**local_labels, **jev_labels}
+        # Your own verdicts win outright; after a retrain the local model's
+        # `important` output carries them over to mail you haven't marked.
+        verdicts = mail_dataset.feedback_for(a["id"], ids)
         for m in msgs:
             dt = _parse_msg_date(m.get("date", ""))
             if dt is not None and dt < cutoff:
                 continue
+            mid = m.get("id")
+            verdict = verdicts.get(mid)
+            if verdict is False:
+                continue
             score, why = _importance_score(m)
             tier = 0
-            if m.get("id") in labeled:
-                tier, reason = mail_jev.importance(labeled[m["id"]])
-                if reason in mail_jev.HIDDEN_REASONS:
+            if mid in labeled:
+                tier, reason = mail_jev.importance(labeled[mid])
+                if reason in mail_jev.HIDDEN_REASONS and verdict is None:
                     continue
                 if tier:
-                    source = "jev" if m["id"] in jev_labels else "local"
+                    source = "jev" if mid in jev_labels else "local"
                     why = [f"{source}: {reason}"]
+            learned = (local_labels.get(mid) or {}).get(mail_jev.LEARNED_KEY)
+            if verdict:
+                tier, why = max(tier, 2), ["you: important"]
+            elif learned is not None and tier < 3:
+                if learned <= mail_jev.NO:
+                    continue
+                if learned >= mail_jev.YES and tier < 2:
+                    tier, why = 2, ["learned: important"]
             if not tier:
                 if score < cfg.IMPORTANT_MIN_SCORE:
                     continue
-                tier = 1 if m.get("id") in labeled else 2
+                tier = 1 if mid in labeled else 2
             rows.append({
+                "id": mid,
+                "marked": verdict,
                 "subject": m.get("subject", "(no subject)"),
                 "from": _display_name(m.get("from", "")),
                 "when": _fmt_when(dt),

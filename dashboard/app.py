@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import gzip
 import hashlib
 import json
@@ -25,20 +26,31 @@ import uuid
 import yaml
 from flask import Flask, jsonify, render_template, request, send_file
 
+try:  # nested project .gitignore matching for the Browse map; optional
+    import pathspec
+except ImportError:  # pragma: no cover - the map then just ignores .gitignore files
+    pathspec = None
+
 import agent
 import autostart
 import chats
+import dashboard_instances
 import config
 import dispatch_engine
 import dispatches
 import externals
 import mailbox
+import mail_dataset
 import mail_refresh
 import news_sources
 import opportunities
 import paths
+import arc_notes
 import arcs
 import quests
+import quest_projects
+import stacks
+import study
 import router
 import schedule
 import todos
@@ -55,13 +67,30 @@ app = Flask(__name__)
 _vault_override = os.environ.get("REGALIA_VAULT") or config.get("vault_path")
 if _vault_override and Path(_vault_override).expanduser().is_dir():
     VAULT_ROOT = Path(_vault_override).expanduser().resolve()
+elif paths.checkout_root():
+    # A checkout's own build is the source app, so its vault is the checkout's
+    # vault — also when a synced config names another machine's vault path.
+    VAULT_ROOT = paths.checkout_root().parent
 elif paths.is_frozen():
     VAULT_ROOT = paths.default_vault()
     VAULT_ROOT.mkdir(parents=True, exist_ok=True)
 else:
     VAULT_ROOT = Path(__file__).parent.parent
+
+
+@app.route("/api/editor/instance")
+def api_editor_instance():
+    response = jsonify(dashboard_instances.identity(VAULT_ROOT, request.host_url))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 IGNORE_DIRS = {".obsidian", ".cursor", ".claude", "templates", "__pycache__", "dashboard", "founders-edition"}
 IGNORE_FILES = {"CLAUDE.md", "README_HOME.md", "USAGE.md", "Home.md"}
+# Installed-dependency trees the Browse map and the live-sync walk never descend
+# into. One venv or node_modules is 10k+ files; a few of them in project folders
+# grew /api/vault-map to ~59k nodes / 48 MB and the map stopped loading.
+DEPENDENCY_DIRS = {"node_modules", "venv", "site-packages", "bower_components", "__pypackages__"}
 
 # The vault map is broader than the task loader: every normal file type is a
 # node. It retains the existing noise/safety exclusions, with Home.md restored
@@ -208,6 +237,14 @@ def _personalization_catalog() -> dict:
     }
 
 
+@app.after_request
+def _static_font_cors(resp):
+    """Let the guide's sandboxed figure frames load KaTeX's fonts (vizkit.js)."""
+    if request.path.startswith("/static/katex/fonts/"):
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
 @app.route("/")
 def index():
     # Boot settings ride into the page inline so the theme applies before first
@@ -232,6 +269,7 @@ def api_settings():
             cfg = config.update(data if isinstance(data, dict) else None)
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
+        _vault_changed()   # ignore rules may have changed what Browse shows
         return jsonify({"settings": config.mask(cfg), "vault_root": str(VAULT_ROOT),
                         "catalog": _personalization_catalog()})
     return jsonify({"settings": config.mask(config.load()), "vault_root": str(VAULT_ROOT),
@@ -500,12 +538,13 @@ def api_browse_upload():
     f.save(str(dest))
 
     saved_rel = dest.relative_to(root).as_posix()
+    _vault_changed()
     return jsonify({"path": saved_rel, "name": dest.name, "folder": dest_rel.as_posix() if dest_rel.parts else "", "size": size})
 
 
 @app.route("/api/browse/move", methods=["POST"])
 def api_browse_move():
-    """Move one visible file to an existing vault folder without overwriting."""
+    """Move one visible file or folder to an existing vault folder without overwriting."""
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get("path"), str) or not isinstance(data.get("folder"), str):
         return jsonify({"error": "Provide a file path and destination folder."}), 400
@@ -530,6 +569,8 @@ def api_browse_move():
         return jsonify({"error": "Can't move files in that location."}), 400
     if source == root / "Home.md":
         return jsonify({"error": "The Home note must stay at the vault root."}), 400
+    if source.is_dir() and folder.is_dir():
+        return _browse_move_folder(root, source, folder)
     if not source.is_file() or not folder.is_dir():
         return jsonify({"error": "File or destination folder not found."}), 404
     destination = folder / source.name
@@ -548,6 +589,36 @@ def api_browse_move():
         return jsonify({"error": "A file with that name already exists in that folder."}), 409
     except OSError:
         return jsonify({"error": "Couldn't move the file. Check folder permissions and filesystem support."}), 400
+    _vault_changed()
+    return jsonify({"path": destination.relative_to(root).as_posix(), "name": source.name,
+                    "folder": folder.relative_to(root).as_posix() if folder != root else ""})
+
+
+def _browse_move_folder(root: Path, source: Path, folder: Path):
+    """Folder half of /api/browse/move (Browse drag-and-drop). Never overwrites:
+    Windows rename already refuses an existing destination; on POSIX, where
+    rename may replace an empty directory, mkdir reserves the name first so the
+    only directory that can be replaced is the empty one we just created."""
+    if folder == source or source in folder.parents:
+        return jsonify({"error": "Can't move a folder into itself."}), 400
+    destination = folder / source.name
+    if destination == source:
+        return jsonify({"error": "Folder is already there."}), 409
+    try:
+        if os.name == "nt":
+            os.rename(source, destination)
+        else:
+            os.mkdir(destination)
+            try:
+                os.rename(source, destination)
+            except OSError:
+                destination.rmdir()
+                raise
+    except FileExistsError:
+        return jsonify({"error": "A folder or file with that name already exists there."}), 409
+    except OSError:
+        return jsonify({"error": "Couldn't move the folder. A file inside may be open in another app."}), 400
+    _vault_changed()
     return jsonify({"path": destination.relative_to(root).as_posix(), "name": source.name,
                     "folder": folder.relative_to(root).as_posix() if folder != root else ""})
 
@@ -561,13 +632,110 @@ def _browser_preview_kind(path: Path) -> str:
     return "none"
 
 
+# Parsed nested .gitignore files, keyed by absolute directory and revalidated
+# by (mtime_ns, size), so a scan re-reads only the ones that changed.
+_GITIGNORE_CACHE: dict[str, tuple] = {}
+
+
+def _gitignore_spec(directory: Path):
+    """The parsed `.gitignore` in `directory`, or None when there isn't one."""
+    path = directory / ".gitignore"
+    try:
+        st = path.stat()
+    except OSError:
+        _GITIGNORE_CACHE.pop(str(directory), None)
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    cached = _GITIGNORE_CACHE.get(str(directory))
+    if cached and cached[0] == stamp:
+        return cached[1]
+    try:
+        spec = pathspec.GitIgnoreSpec.from_lines(
+            path.read_text(encoding="utf-8", errors="replace").splitlines())
+    except (OSError, ValueError):
+        spec = None
+    _GITIGNORE_CACHE[str(directory)] = (stamp, spec)
+    return spec
+
+
+def _vault_ignore_patterns() -> list[tuple[str, bool, bool]]:
+    """Settings → vault_ignore as (pattern, folders_only, whole_path) triples,
+    lowercased. A bare name matches any entry with that name; a trailing "/"
+    limits it to folders; a "/" elsewhere matches the vault-relative path."""
+    patterns = []
+    for line in str(config.get("vault_ignore") or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        folders_only = line.endswith("/")
+        line = line.strip("/").lower()
+        if line:
+            patterns.append((line, folders_only, "/" in line))
+    return patterns
+
+
+class _VaultScan:
+    """What Browse and the live-sync walk skip, decided once per scan.
+
+    Built-in rules (hidden entries, IGNORE_DIRS, DEPENDENCY_DIRS) plus the
+    user's Settings patterns plus every nested project `.gitignore`. The vault
+    root's own .gitignore is deliberately not consulted: it decides what gets
+    published (it hides whole private areas), not what is worth browsing."""
+
+    def __init__(self, root: Path | None = None):
+        self.root = (root or VAULT_ROOT).resolve()
+        self.patterns = _vault_ignore_patterns()
+        self.gitignore = pathspec is not None and config.get("vault_gitignore") is not False
+        self._specs: dict[tuple, tuple] = {(): ()}
+
+    def _specs_for(self, parts: tuple) -> tuple:
+        """(base parts, spec) for every .gitignore governing a directory."""
+        cached = self._specs.get(parts)
+        if cached is None:
+            inherited = self._specs_for(parts[:-1])
+            spec = _gitignore_spec(self.root.joinpath(*parts))
+            cached = inherited + ((parts, spec),) if spec is not None else inherited
+            self._specs[parts] = cached
+        return cached
+
+    def skips(self, parts: tuple, is_dir: bool) -> bool:
+        """Whether one entry (vault-relative path parts) is skipped, judging
+        only its last component: walkers have already accepted its parents."""
+        name = parts[-1]
+        if name.startswith(".") or name in IGNORE_DIRS or name in DEPENDENCY_DIRS:
+            return True
+        if self.patterns:
+            low_name = name.lower()
+            low_path = "/".join(parts).lower()
+            for pattern, folders_only, whole_path in self.patterns:
+                if folders_only and not is_dir:
+                    continue
+                if fnmatch.fnmatchcase(low_path if whole_path else low_name, pattern):
+                    return True
+        if self.gitignore and len(parts) > 1:
+            for base, spec in self._specs_for(parts[:-1]):
+                sub = "/".join(parts[len(base):]) + ("/" if is_dir else "")
+                if spec.match_file(sub):
+                    return True
+        return False
+
+    def allows_path(self, rel: Path, is_dir: bool | None = None) -> bool:
+        """Full check for a single path: every ancestor and the entry itself."""
+        if not rel.parts:
+            return False
+        for i in range(1, len(rel.parts)):
+            if self.skips(rel.parts[:i], True):
+                return False
+        if is_dir is None:
+            is_dir = (self.root / rel).is_dir()
+        if self.skips(rel.parts, is_dir):
+            return False
+        return is_dir or rel.name not in BROWSER_IGNORE_FILES
+
+
 def _browser_rel_allowed(rel: Path) -> bool:
     """Whether a vault-relative path belongs in the read-only browser map."""
-    if not rel.parts or any(part.startswith(".") for part in rel.parts):
-        return False
-    if any(part in IGNORE_DIRS for part in rel.parts):
-        return False
-    return rel.name not in BROWSER_IGNORE_FILES
+    return _VaultScan().allows_path(rel)
 
 
 def _browser_stat(path: Path) -> tuple[int, int]:
@@ -576,6 +744,32 @@ def _browser_stat(path: Path) -> tuple[int, int]:
         return stat.st_size, round(stat.st_mtime)
     except OSError:
         return 0, 0
+
+
+# Raw link targets per note, keyed by absolute path and revalidated by
+# (mtime_ns, size): a map rebuild re-reads only the notes that changed, instead
+# of every Markdown file in the vault. Targets are stored unresolved because
+# resolution depends on the whole inventory, which can change around a note.
+_LINK_CACHE: dict[str, tuple] = {}
+_WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+_MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+
+def _note_link_targets(path: Path, stamp: tuple | None) -> list[tuple[str, bool]]:
+    """[(raw target, is_markdown_link)] for one note, from cache when unchanged."""
+    key = str(path)
+    cached = _LINK_CACHE.get(key)
+    if cached is not None and stamp is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    raws = [(m.group(1), False) for m in _WIKILINK_RE.finditer(content)]
+    raws += [(m.group(1), True) for m in _MARKDOWN_LINK_RE.finditer(content)]
+    if stamp is not None:
+        _LINK_CACHE[key] = (stamp, raws)
+    return raws
 
 
 def _vault_map() -> dict:
@@ -624,55 +818,82 @@ def _vault_map() -> dict:
         else:
             parent["file_children"] += 1
 
-    def walk(directory: Path, parent_id: str) -> None:
+    scan = _VaultScan(root)
+    stamps: dict[str, tuple[int, int]] = {}   # md path -> (mtime_ns, size) for the link cache
+
+    def walk(directory: str, parts: tuple, parent_id: str) -> None:
+        # os.scandir rather than Path.iterdir: each entry carries its type (and
+        # on Windows its stat) from the directory listing, so a ~13k-entry vault
+        # isn't paying two extra stat calls and a relative_to() per entry.
         try:
-            entries = list(directory.iterdir())
+            with os.scandir(directory) as it:
+                entries = list(it)
         except OSError:
             return
-        directories = sorted(
-            (p for p in entries if p.is_dir() and not p.is_symlink()),
-            key=lambda p: p.name.lower(),
-        )
-        files = sorted(
-            (p for p in entries if p.is_file() and not p.is_symlink()),
-            key=lambda p: p.name.lower(),
-        )
-        for child_dir in directories:
-            rel = child_dir.relative_to(root)
-            if not _browser_rel_allowed(rel):
+        directories, files = [], []
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir():
+                    directories.append(entry)
+                elif entry.is_file():
+                    files.append(entry)
+            except OSError:
                 continue
-            path = rel.as_posix()
+        directories.sort(key=lambda e: e.name.lower())
+        files.sort(key=lambda e: e.name.lower())
+        for child_dir in directories:
+            rel_parts = parts + (child_dir.name,)
+            if scan.skips(rel_parts, True):
+                continue
+            path = "/".join(rel_parts)
             node_id = f"folder:{path}"
-            _, modified = _browser_stat(child_dir)
+            try:
+                modified = round(child_dir.stat().st_mtime)
+            except OSError:
+                modified = 0
             node = {
                 "id": node_id, "path": path, "name": child_dir.name,
                 "kind": "folder", "extension": "", "parent": parent_id,
-                "depth": len(rel.parts), "size": 0, "modified": modified,
+                "depth": len(rel_parts), "size": 0, "modified": modified,
                 "preview_kind": "none", "exists": True, "children": 0,
                 "folder_children": 0, "file_children": 0, "links": 0,
             }
             add_child(parent_id, node, "branch" if parent_id == home_id else "contains")
-            walk(child_dir, node_id)
+            walk(child_dir.path, rel_parts, node_id)
         for child_file in files:
-            rel = child_file.relative_to(root)
-            if rel.as_posix().lower() == "home.md" or not _browser_rel_allowed(rel):
+            name = child_file.name
+            rel_parts = parts + (name,)
+            if ((not parts and name.lower() == "home.md") or scan.skips(rel_parts, False)
+                    or name in BROWSER_IGNORE_FILES):
                 continue
-            path = rel.as_posix()
+            path = "/".join(rel_parts)
             node_id = f"file:{path}"
-            size, modified = _browser_stat(child_file)
+            stem, ext = os.path.splitext(name)
+            ext = ext.lower()
+            try:
+                st = child_file.stat()
+                size, modified = st.st_size, round(st.st_mtime)
+                if ext == ".md":
+                    stamps[path] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                size, modified = 0, 0
             node = {
-                "id": node_id, "path": path, "name": child_file.name,
-                "kind": "file", "extension": child_file.suffix.lower(),
-                "parent": parent_id, "depth": len(rel.parts), "size": size,
-                "modified": modified, "preview_kind": _browser_preview_kind(child_file),
+                "id": node_id, "path": path, "name": name,
+                "kind": "file", "extension": ext,
+                "parent": parent_id, "depth": len(rel_parts), "size": size,
+                "modified": modified,
+                "preview_kind": "text" if ext in BROWSER_TEXT_EXTS else
+                                "image" if ext in BROWSER_IMAGE_EXTS else "none",
                 "exists": True, "children": 0, "folder_children": 0,
                 "file_children": 0, "links": 0,
             }
             add_child(parent_id, node, "branch" if parent_id == home_id else "contains")
-            file_stems.setdefault(child_file.stem.lower(), []).append(node_id)
-            file_names.setdefault(child_file.name.lower(), []).append(node_id)
+            file_stems.setdefault(stem.lower(), []).append(node_id)
+            file_names.setdefault(name.lower(), []).append(node_id)
 
-    walk(root, home_id)
+    walk(str(root), (), home_id)
 
     def exact_target(candidate: str) -> str | None:
         candidate = posixpath.normpath(candidate.replace("\\", "/")).lstrip("/")
@@ -723,25 +944,27 @@ def _vault_map() -> dict:
         stemmed = file_stems.get(key_stem, [])
         return stemmed[0] if len(stemmed) == 1 else None
 
-    wikilink_re = re.compile(r"\[\[([^\]]+)\]\]")
-    markdown_link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
     authored: set[tuple[str, str]] = set()
     for node in nodes:
         if node["extension"] != ".md" or not node["exists"]:
             continue
         source_path = node["path"]
-        try:
-            content = (root / source_path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for match in wikilink_re.finditer(content):
-            target_id = resolve_link(source_path, match.group(1), markdown=False)
+        stamp = stamps.get(source_path)
+        if stamp is None and node["kind"] == "home":
+            try:
+                st = (root / source_path).stat()
+                stamp = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+        raws = _note_link_targets(root / source_path, stamp)
+        for raw, markdown in raws:
+            target_id = resolve_link(source_path, raw, markdown=markdown)
             if target_id and target_id != node["id"]:
                 authored.add((node["id"], target_id))
-        for match in markdown_link_re.finditer(content):
-            target_id = resolve_link(source_path, match.group(1), markdown=True)
-            if target_id and target_id != node["id"]:
-                authored.add((node["id"], target_id))
+    # Forget notes that no longer exist so the cache can't grow without bound.
+    live = {str(root / p) for p in stamps} | {str(root / "Home.md")}
+    for key in [k for k in _LINK_CACHE if k not in live]:
+        _LINK_CACHE.pop(key, None)
 
     for source, target in sorted(authored):
         edges.append({"source": source, "target": target, "kind": "link"})
@@ -753,7 +976,175 @@ def _vault_map() -> dict:
 
 @app.route("/api/vault-map")
 def api_vault_map():
+    """The whole map in one response. Browse itself loads on demand through
+    the routes below; this stays as the complete, uncached view."""
     return jsonify(_vault_map())
+
+
+# ── Browse, on demand ───────────────────────────────────────────────────────
+# The full map is tens of thousands of nodes on a real vault, while Browse
+# shows the few dozen under the folders you have open. So the server keeps the
+# whole inventory (rebuilt only when the live-sync fingerprint moves; unchanged
+# notes reuse their parsed links) and the page asks for slices: the folders it
+# has open, search hits, the note-link list, and the folder list for Move.
+_MAP_LOCK = threading.Lock()
+_MAP_CACHE: dict = {"key": None, "value": None}
+VAULT_SEARCH_LIMIT = 300
+VAULT_SLICE_MAX_IDS = 2000
+# How old a fingerprint the inventory trusts. The page's live-sync poll
+# refreshes it every few seconds and learns of a change *from* that refresh, so
+# a slice requested on its heels sees the new hash; expanding a folder in
+# between reuses it instead of walking the vault again. Writes this server
+# makes call _vault_changed(), and a manual Refresh asks for `fresh`.
+VAULT_INVENTORY_REVISION_AGE = 10.0
+
+
+def _vault_inventory(fresh: bool = False) -> dict:
+    """The full map plus lookup indexes, cached against the vault fingerprint."""
+    rev = _vault_revision(0.0 if fresh else VAULT_INVENTORY_REVISION_AGE)
+    key = (str(VAULT_ROOT), rev["tree"], rev["notes"])
+    with _MAP_LOCK:
+        if _MAP_CACHE["key"] == key:
+            return _MAP_CACHE["value"]
+        data = _vault_map()
+        children: dict[str, list[dict]] = {}
+        for node in data["nodes"]:
+            if node["parent"]:
+                children.setdefault(node["parent"], []).append(node)
+        value = {
+            "root": data["root"],
+            "nodes": data["nodes"],
+            "by_id": {node["id"]: node for node in data["nodes"]},
+            "children": children,
+            "links": [[e["source"], e["target"]] for e in data["edges"] if e["kind"] == "link"],
+        }
+        _MAP_CACHE.update(key=key, value=value)
+        return value
+
+
+def _id_list(value) -> list[str] | None:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > VAULT_SLICE_MAX_IDS or \
+            not all(isinstance(v, str) for v in value):
+        return None
+    return value
+
+
+@app.route("/api/vault-map/slice", methods=["POST"])
+def api_vault_map_slice():
+    """Home, the top level, and the children of each requested open folder.
+
+    `open` lists folder ids whose contents the page shows; `keep` lists extra
+    node ids to include (the selection) so a refresh doesn't drop them. Open
+    ids that no longer exist come back in `missing` so the page stops asking."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Provide the open folders."}), 400
+    open_ids, keep_ids = _id_list(data.get("open")), _id_list(data.get("keep"))
+    if open_ids is None or keep_ids is None:
+        return jsonify({"error": f"open and keep must be lists of at most {VAULT_SLICE_MAX_IDS} ids."}), 400
+    inv = _vault_inventory(fresh=data.get("fresh") is True)
+    by_id, children, root = inv["by_id"], inv["children"], inv["root"]
+    picked: dict[str, dict] = {root: by_id[root]}
+    for child in children.get(root, []):
+        picked.setdefault(child["id"], child)
+    loaded, missing = [], []
+    for folder_id in dict.fromkeys(open_ids):
+        if folder_id == root:
+            continue
+        folder = by_id.get(folder_id)
+        if folder is None or folder["kind"] != "folder":
+            missing.append(folder_id)
+            continue
+        loaded.append(folder_id)
+        picked.setdefault(folder_id, folder)
+        for child in children.get(folder_id, []):
+            picked.setdefault(child["id"], child)
+    for node_id in keep_ids:
+        if node_id in by_id:
+            picked.setdefault(node_id, by_id[node_id])
+    return jsonify({"root": root, "total": len(inv["nodes"]), "nodes": list(picked.values()),
+                    "loaded": loaded, "missing": missing})
+
+
+@app.route("/api/vault-links")
+def api_vault_links():
+    """Every authored note link as [source id, target id]."""
+    return jsonify({"links": _vault_inventory()["links"]})
+
+
+@app.route("/api/vault-search")
+def api_vault_search():
+    """Name/path matches across the whole map, each with its ancestor folders
+    so the tree can show where it lives. Capped at VAULT_SEARCH_LIMIT."""
+    query = (request.args.get("q") or "").strip().lower()
+    if not query:
+        return jsonify({"query": "", "matches": [], "nodes": [], "total": 0})
+    inv = _vault_inventory()
+    by_id = inv["by_id"]
+    hits = [n for n in inv["nodes"] if query in n["name"].lower() or query in n["path"].lower()]
+    nodes: dict[str, dict] = {}
+    for node in hits[:VAULT_SEARCH_LIMIT]:
+        current = node
+        while current is not None and current["id"] not in nodes:
+            nodes[current["id"]] = current
+            current = by_id.get(current["parent"]) if current["parent"] else None
+    return jsonify({"query": query, "matches": [n["id"] for n in hits[:VAULT_SEARCH_LIMIT]],
+                    "nodes": list(nodes.values()), "total": len(hits)})
+
+
+@app.route("/api/vault-folders")
+def api_vault_folders():
+    """Every mapped folder path, for the inspector's Move-to-folder list."""
+    return jsonify({"folders": sorted((n["path"] for n in _vault_inventory()["nodes"]
+                                       if n["kind"] == "folder"), key=str.lower)})
+
+
+_VAULT_STARS_LOCK = threading.Lock()
+
+
+def _vault_star_namespace() -> str:
+    return hashlib.sha256(os.path.normcase(str(VAULT_ROOT.resolve())).encode()).hexdigest()[:24]
+
+
+def _vault_star_available(relative: str) -> bool:
+    root = VAULT_ROOT.resolve()
+    try:
+        target = (root / relative).resolve()
+        return target.is_relative_to(root) and target.is_dir() and _browser_rel_allowed(Path(relative))
+    except (OSError, ValueError):
+        return False
+
+
+@app.route("/api/vault-stars", methods=["GET", "POST"])
+def api_vault_stars():
+    """Saved folder shortcuts for this vault, independent of the desktop port."""
+    namespace = _vault_star_namespace()
+    with _VAULT_STARS_LOCK:
+        stored = config.load().get("vault_starred_folders", {})
+        folders = list(stored.get(namespace, []))
+        if request.method == "POST":
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict) or not isinstance(data.get("starred"), bool):
+                return jsonify({"error": "Provide a folder path and starred boolean."}), 400
+            try:
+                relative = config.starred_folder_path(data.get("path"))
+            except ValueError as error:
+                return jsonify({"error": str(error)}), 400
+            if data["starred"] and not _vault_star_available(relative):
+                return jsonify({"error": "Choose a folder visible in the vault map."}), 400
+            folders = [folder for folder in folders if folder != relative]
+            if data["starred"]:
+                folders.append(relative)
+            try:
+                config.update({"vault_starred_folders": {**stored, namespace: folders}})
+            except ValueError as error:
+                return jsonify({"error": str(error)}), 400
+        return jsonify({"folders": [{"id": "folder:" + folder, "path": folder,
+                                      "name": folder.rsplit("/", 1)[-1],
+                                      "available": _vault_star_available(folder)} for folder in folders],
+                        "revision": config.vault_stars_revision()})
 
 
 @app.route("/api/vault-preview")
@@ -811,11 +1202,27 @@ def _launch_default_app(target: Path) -> None:
         subprocess.Popen(["xdg-open", str(target)])
 
 
+def _reveal_in_file_manager(target: Path) -> None:
+    """Show a path in Explorer/Finder: a folder opens itself, a file opens its
+    parent with the file selected (Linux has no portable select, so it opens
+    the parent). No shell; Windows paths can't contain a quote, so the quoted
+    /select argument is safe to assemble."""
+    if target.is_dir():
+        _launch_default_app(target)
+    elif sys.platform == "win32":
+        subprocess.Popen(f'explorer /select,"{target}"')
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target.parent)])
+
+
 @app.route("/api/vault-open", methods=["POST"])
 def api_vault_open():
     """Hand a vault file (or folder) to this machine's default application.
 
-    Powers double-click in Browse. Same resolution + traversal + browser-filter
+    Powers double-click and "Open" in Browse; `reveal: true` shows it in the
+    file manager instead (inspector button + tree right-click). Same resolution + traversal + browser-filter
     guards as /api/vault-preview, so only paths the map already exposes can be
     opened; the launch itself is fire-and-forget (the OS picks the handler, we
     never build a shell command from the path). Local, single-user trust model —
@@ -838,7 +1245,10 @@ def api_vault_open():
         return jsonify({"error": "file is excluded from browser"}), 404
 
     try:
-        _launch_default_app(target)
+        if data.get("reveal") is True:
+            _reveal_in_file_manager(target)
+        else:
+            _launch_default_app(target)
     except OSError as e:
         return jsonify({"error": f"Could not open that file: {e}"}), 500
     return jsonify({"opened": rel.as_posix()})
@@ -921,10 +1331,11 @@ def api_recent_folders():
 # of /api/vault-map, and the client only refetches when a hash actually moves.
 #
 # Two hashes, because the two expensive endpoints have different inputs:
-#   notes → every .md the task loader / recent-folders / calendar can see
-#   tree  → every file the Browse map lists (_browser_rel_allowed)
-# Hashing (relpath, mtime_ns, size) means edits, adds, deletes and renames all
-# move the hash, while a pure read does not.
+#   notes → every .md the task loader / recent-folders / calendar can see,
+#           as (relpath, mtime_ns, size): edits, adds, deletes, renames
+#   tree  → the *structure* Browse lists (relpaths of its files and folders):
+#           adds, deletes, renames, but not content edits
+# A pure read moves neither.
 #
 # Known limit: the walk prunes hidden directories, so a note buried inside one
 # (`.github/notes.md`) is not watched even though load_tasks' rglob would find
@@ -939,6 +1350,7 @@ _REVISION_CACHE: dict = {"at": 0.0, "value": None}
 def _scan_vault_revision() -> dict:
     """Stat-only walk of the vault, hashed into a notes/tree revision pair."""
     root = VAULT_ROOT.resolve()
+    scan = _VaultScan(root)
     notes = hashlib.blake2b(digest_size=16)
     tree = hashlib.blake2b(digest_size=16)
     note_files = tree_files = 0
@@ -948,23 +1360,30 @@ def _scan_vault_revision() -> dict:
         except ValueError:  # a symlink walked us outside the vault
             dirnames[:] = []
             continue
-        # Prune in place so we never descend into ignored/hidden trees. This is
-        # the whole reason the walk is cheap — .git/, dashboard/, .obsidian/ …
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in IGNORE_DIRS and not d.startswith(".")
-        )
+        # Prune in place so we never descend into skipped trees: hidden ones
+        # (.git/), IGNORE_DIRS, dependency trees, and the Browse ignore rules
+        # (Settings patterns + project .gitignores). This is the whole reason
+        # the walk is cheap, and it keeps the tree hash in step with the map.
+        base = rel_dir.parts
+        prefix = rel_dir.as_posix() + "/" if base else ""
+        dirnames[:] = sorted(d for d in dirnames if not scan.skips(base + (d,), True))
+        for d in dirnames:
+            tree.update(f"{prefix}{d}/\n".encode("utf-8", "replace"))
         for fname in sorted(filenames):
-            rel = rel_dir / fname
-            try:
-                st = os.stat(os.path.join(dirpath, fname))
-            except OSError:
-                continue  # vanished mid-walk; the next poll will settle it
-            stamp = f"{rel.as_posix()}|{st.st_mtime_ns}|{st.st_size}\n".encode("utf-8", "replace")
+            rel_posix = prefix + fname
             if fname.lower().endswith(".md"):
-                notes.update(stamp)
+                try:
+                    st = os.stat(os.path.join(dirpath, fname))
+                except OSError:
+                    continue  # vanished mid-walk; the next poll will settle it
+                notes.update(f"{rel_posix}|{st.st_mtime_ns}|{st.st_size}\n"
+                             .encode("utf-8", "replace"))
                 note_files += 1
-            if _browser_rel_allowed(rel):
-                tree.update(stamp)
+            # Structure only: a file's edits don't move `tree`, so an agent
+            # rewriting source files doesn't make Browse remap every poll.
+            # Note edits still reach the map through `notes` (links).
+            if not scan.skips(base + (fname,), False) and fname not in BROWSER_IGNORE_FILES:
+                tree.update(f"{rel_posix}\n".encode("utf-8", "replace"))
                 tree_files += 1
     return {
         "notes": notes.hexdigest(),
@@ -975,16 +1394,28 @@ def _scan_vault_revision() -> dict:
     }
 
 
-def _vault_revision() -> dict:
-    """Cached vault fingerprint — recomputed at most once per _REVISION_TTL."""
+def _vault_revision(max_age: float = _REVISION_TTL) -> dict:
+    """Cached vault fingerprint — recomputed once it is older than `max_age`."""
     now = time.time()
+    root = str(VAULT_ROOT)
     with _REVISION_LOCK:
         cached = _REVISION_CACHE["value"]
-        if cached is not None and now - _REVISION_CACHE["at"] < _REVISION_TTL:
+        if (cached is not None and _REVISION_CACHE.get("root") == root
+                and now - _REVISION_CACHE["at"] < max_age):
             return cached
         value = _scan_vault_revision()
-        _REVISION_CACHE.update(at=now, value=value)
+        _REVISION_CACHE.update(at=now, value=value, root=root)
         return value
+
+
+def _vault_changed() -> None:
+    """Drop the memoized fingerprint and map after a write this server made
+    (move, upload, new project, ignore-rule change), so the client's immediate
+    refetch sees it instead of a snapshot up to _REVISION_TTL old."""
+    with _REVISION_LOCK:
+        _REVISION_CACHE.update(at=0.0, value=None)
+    with _MAP_LOCK:
+        _MAP_CACHE.update(key=None, value=None)
 
 
 @app.route("/api/vault-revision")
@@ -994,7 +1425,7 @@ def api_vault_revision():
     # notice writes it didn't make. todos.revision() is a single stat (no read,
     # no parse) and sits outside the cached vault walk, which stays purely about
     # the vault so a to-do write can never invalidate the expensive scan.
-    return jsonify(dict(_vault_revision(), todos=todos.revision(),
+    return jsonify(dict(_vault_revision(), stars=config.vault_stars_revision(), todos=todos.revision(),
                         quests=quests.revision(), schedule=schedule.revision()))
 
 
@@ -2096,6 +2527,7 @@ def api_create_project():
         msg = str(e)
         status = 409 if "already exists" in msg else 400
         return jsonify({"error": msg}), status
+    _vault_changed()
     return jsonify(result)
 
 
@@ -2227,7 +2659,7 @@ def api_agent_runs():
 
 _ACTIVITY_WRITE_TOOLS = {
     "write_note", "write_file", "write", "edit", "multiedit",
-    "notebookedit", "file_change",
+    "notebookedit", "file_change", "files", "replace", "replace_in_file",
 }
 _ACTIVITY_FILE_CAPS = {"vault_read", "vault_write", "code_read", "code_write", "run_checks"}
 
@@ -2283,6 +2715,8 @@ def _activity_edit_paths(events: list[dict], scope: str) -> list[str]:
             continue
         tool_input = event.get("input") if isinstance(event.get("input"), dict) else {}
         raw_paths = [tool_input.get(key) for key in ("path", "file_path", "notebook_path")]
+        if isinstance(tool_input.get("paths"), list):
+            raw_paths = tool_input["paths"]
         for change in tool_input.get("changes") or []:
             if isinstance(change, dict):
                 raw_paths.append(change.get("path") or change.get("file_path"))
@@ -2311,6 +2745,22 @@ def _vault_activity() -> dict:
             "scope": folder,
             "editing_paths": _activity_edit_paths(run["steps"], folder),
             "source": "agent",
+        })
+
+    with _CHAT_STREAMS_LOCK:
+        chat_runs = [dict(run, steps=list(run.get("steps") or []))
+                     for run in _CHAT_STREAMS.values()
+                     if run.get("status") == "running" and run.get("chat_id")]
+    for run in chat_runs:
+        activities.append({
+            "id": f"chat:{run['id']}", "chat_id": run["chat_id"],
+            "name": run.get("title") or "Chat", "tier": run.get("tier") or "",
+            "provider": _activity_provider(run.get("tier") or ""),
+            "scope": run.get("area") or "",
+            # Chat tools retain a vault-root cwd; an area's label is context,
+            # not a new permission boundary or a prefix for actual tool paths.
+            "editing_paths": _activity_edit_paths(run["steps"], ""),
+            "source": "chat",
         })
 
     try:
@@ -2410,7 +2860,8 @@ def api_agent_definition(agent_id):
 
 @app.route("/api/agent/models")
 def api_agent_models():
-    return jsonify(dispatch_engine.model_catalog())
+    # ?refresh=1 re-probes the Claude plan's models and waits for the result.
+    return jsonify(dispatch_engine.model_catalog(refresh=request.args.get("refresh") == "1"))
 
 
 @app.route("/api/dispatches", methods=["GET", "POST"])
@@ -2711,6 +3162,7 @@ def api_mail_important():
         # Newly arrived mail gets scored in the background, never in this request.
         out["refreshing"] = (out["available"] and not app.config.get("TESTING")
                              and mail_refresh.start())
+        out["retrain"] = mail_refresh.retrain_state["status"]
         return jsonify(out)
     except mailbox.MailboxError as e:
         return jsonify({"available": False, "messages": [], "errors": [e.message]})
@@ -2721,18 +3173,52 @@ def api_inbox(account_id):
     limit = request.args.get("limit", "")
     query = request.args.get("q", "")
     try:
-        return jsonify(mailbox.fetch_inbox(account_id, limit=limit or mailbox.cfg.DEFAULT_INBOX_LIMIT,
-                                           query=query))
+        data = mailbox.fetch_inbox(account_id, limit=limit or mailbox.cfg.DEFAULT_INBOX_LIMIT,
+                                   query=query)
     except mailbox.MailboxError as e:
         return jsonify({"error": e.message}), e.status
+    # Your important / not-important marks, read fresh (the listing is cached).
+    marks = mail_dataset.feedback_for(account_id, [m.get("id", "") for m in data["messages"]])
+    return jsonify({**data, "messages": [{**m, "marked": marks.get(m.get("id"))}
+                                         for m in data["messages"]]})
 
 
 @app.route("/api/email/<account_id>/<path:msg_id>")
 def api_email(account_id, msg_id):
+    """One message. ?rich=1 (the reader, on open) adds the sanitized `html`
+    with inline images embedded; remote images load in the page's sandbox."""
+    rich = request.args.get("rich") == "1"
     try:
-        return jsonify(mailbox.read_message(account_id, msg_id))
+        msg = mailbox.read_message(account_id, msg_id, rich=rich)
     except mailbox.MailboxError as e:
         return jsonify({"error": e.message}), e.status
+    msg["marked"] = mail_dataset.feedback_for(account_id, [msg_id]).get(msg_id)
+    return jsonify(msg)
+
+
+@app.route("/api/mail/feedback", methods=["POST"])
+def api_mail_feedback():
+    """Your verdict on one message: {account_id, id, important: true|false|null}.
+
+    Stored in the mail dataset (snapshotting the message if needed), obeyed by
+    the Important-mail panel at once, and used to retrain the local classifier
+    after a short quiet period.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Feedback payload must be an object."}), 400
+    account_id = str(data.get("account_id") or "").strip()
+    msg_id = str(data.get("id") or "").strip()
+    important = data.get("important")
+    if not account_id or not msg_id or important not in (True, False, None):
+        return jsonify({"error": "account_id, id and important (true/false/null) are required."}), 400
+    surface = str(data.get("surface") or "")
+    try:
+        mail_dataset.set_feedback(account_id, msg_id, important, surface)
+    except mailbox.MailboxError as e:
+        return jsonify({"error": e.message}), e.status
+    retrain = (not app.config.get("TESTING")) and mail_refresh.schedule_retrain()
+    return jsonify({"ok": True, "important": important, "retrain": bool(retrain)})
 
 
 @app.route("/api/email/draft", methods=["POST"])
@@ -2817,6 +3303,34 @@ def _vault_outline(max_lines: int = 250) -> str:
     if len(lines) >= max_lines:
         out += "\n…(structure truncated)"
     return out
+
+
+# The chat panel renders replies as Markdown with KaTeX math (renderMd() in
+# index.html), so a plain text chat turn tells the model what will render. It
+# is MATH_NOTATION without the JSON-escaping rule: chat replies are prose, not
+# JSON. Voice turns send their own spoken-style system ("no markdown"), which
+# replaces this block instead of contradicting it.
+CHAT_FORMAT = r"""Formatting: your reply is rendered as Markdown in the chat panel. Use it where it helps reading, not for decoration: short paragraphs; **bold** for key terms; bulleted or numbered lists (indent to nest); ## headings only for long, sectioned answers; tables (a | header | row, then a |---| separator row) for comparisons; `inline code` for file names, paths and identifiers; fenced code blocks with a language tag (```python) for code and commands; > for quoting a note; [text](https://...) for links.
+
+Math notation: write math (subscripts, superscripts, fractions, vectors, matrices, Greek letters, sums, integrals) as LaTeX between $...$ inline, or $$...$$ on its own line for a displayed equation: $x_{n+1}$, $e^{-x}$, $\frac{a}{b}$, $\lambda_1$, $R^\top$, $\begin{pmatrix}1 & 2 \\ 3 & 4\end{pmatrix}$, $O(n^2)$. Don't write ASCII stand-ins like x^2, x_i or [[a, b],[c, d]], and don't put math in code blocks. Keep prose, units and plain numbers as plain text, keep each formula short, and never wrap a whole sentence in $. Write a literal dollar sign that sits next to text as \$."""
+
+
+# Claude Code's Grep (ripgrep) skips gitignored files, and the vault's private
+# areas (schoolwork/, internship-projects/, arc notes in courses/, …) are gitignored. Glob, Read and the
+# shell still reach them, so a vault-wide chat is told to use those instead.
+CLAUDE_VAULT_SEARCH_NOTE = (
+    "Vault access: you can read and edit any file in the vault (your working directory). "
+    "Grep skips gitignored folders such as schoolwork/, internship-projects/ and the arc notes in courses/, so when "
+    "a search there comes back empty, find files with Glob and read them, or search with "
+    "the shell (rg --no-ignore, or Select-String on Windows).")
+
+
+def _chat_panel_system(user_system: str | None) -> str:
+    """System text for a chat panel turn: the caller's own system if it sent one
+    (voice), else the Markdown and math rendering rules."""
+    if user_system and user_system.strip():
+        return user_system
+    return CHAT_FORMAT
 
 
 def _vault_chat_system(user_system: str | None) -> str:
@@ -3012,21 +3526,19 @@ def api_chat():
     tier = str(data.get("tier") or "fast").strip().lower()
     if tier not in router.TIERS:
         return jsonify({"error": f"Unknown tier '{tier}'."}), 400
-    user_system = data.get("system") if isinstance(data.get("system"), str) else None
+    user_system = _chat_panel_system(
+        data.get("system") if isinstance(data.get("system"), str) else None)
     # "Edit mode" — lets chat change vault notes. Each tier honors it differently:
     # fast/smart/openai/gemini unlock the write tools in the loop below; the
     # account-CLI tiers (ChatGPT, Google, Claude) switch their sandbox/approval
     # policy in router.chat().
     edit_mode = bool(data.get("edit"))
-    # A per-request model override is honored for the tiers whose UI exposes a
-    # model picker: the local (fast/Ollama) tier and the account-CLI tiers
-    # (chatgpt/Codex, google/Gemini CLI, claude). Smart/OpenAI/Gemini API stay on
-    # the Settings-configured model, so an Ollama model name can never be handed
-    # to Anthropic on the smart tier.
+    # A per-request model override is honored on every tier. The page stores
+    # overrides per tier (fast's Ollama model apart from each other tier's), so an
+    # Ollama name is never sent with tier=smart; blank uses the Settings model.
     raw_model = data.get("model")
     model = (raw_model.strip()
-             if (tier in ("fast", "chatgpt", "google", "claude")
-                 and isinstance(raw_model, str) and raw_model.strip())
+             if (isinstance(raw_model, str) and raw_model.strip())
              else None)
 
     # Tool-loop tiers run the model over the real vault tools. Fast (local) always
@@ -3155,7 +3667,8 @@ def _codex_tool_label(item: dict) -> tuple[str, dict]:
             str(change.get("path") or change.get("file_path") or "")
             for change in (item.get("changes") or []) if isinstance(change, dict)
         ]
-        return "Files", {"path": ", ".join(filter(None, paths))[:_TOOL_INPUT_CLIP] or "editing"}
+        return "Files", {"path": ", ".join(filter(None, paths))[:_TOOL_INPUT_CLIP] or "editing",
+                         "paths": paths[:100]}
     if kind == "mcp_tool_call":
         server = str(item.get("server") or "").strip()
         tool = str(item.get("tool") or item.get("name") or "tool").strip()
@@ -3229,6 +3742,9 @@ def _chat_stream_worker(run_id, messages, system, model, attachments, edit_mode,
                             "ok": exit_code in (0, None),
                             "output": str(item.get("aggregated_output") or "")[:400],
                         })
+                    elif kind == "file_change" and isinstance(item.get("changes"), list):
+                        label, tool_input = _codex_tool_label(item)
+                        append({"type": "tool", "tool": label, "input": tool_input})
                     elif kind == "reasoning":
                         # `codex exec --json` has used `text` for this readable
                         # progress summary; app-server names it `summary`. Its
@@ -3262,8 +3778,10 @@ def _chat_stream_worker(run_id, messages, system, model, attachments, edit_mode,
                         if detail:
                             append({"type": "status", "text": detail[:500]})
         elif tier == "claude":
+            claude_system = ("\n\n".join(filter(None, [system, CLAUDE_VAULT_SEARCH_NOTE]))
+                             if edit_mode else system)
             for ev in router.claude_code_chat_stream(
-                    messages, system=system, model=model,
+                    messages, system=claude_system, model=model,
                     attachments=attachments, allow_write=edit_mode, research=research):
                 etype = ev.get("type")
                 if etype == "system" and ev.get("subtype") == "init":
@@ -3415,13 +3933,20 @@ def api_chat_stream():
     tier = str(data.get("tier") or "claude").strip().lower()
     if tier not in router.TIERS:
         return jsonify({"error": f"Unknown tier '{tier}'."}), 400
-    user_system = data.get("system") if isinstance(data.get("system"), str) else None
-    edit_mode = bool(data.get("edit"))
-    # Per-conversation account model override; empty uses the account/plan default.
+    context = _chat_request_context(data)
+    user_system = _chat_panel_system(
+        data.get("system") if isinstance(data.get("system"), str) else None)
+    if context.get("area"):
+        user_system += (f"\nThis conversation's work area is {context['area']} (vault-relative). "
+                        "Focus on this area unless asked otherwise. Tool paths remain relative to the vault root.")
+    # Every Chat-view conversation (and Regalia Code's general chat) can read and
+    # edit the whole vault: Edit mode is always on here, whatever the request says.
+    # The Quests guide has its own route and stays read-only.
+    edit_mode = True
+    # Per-conversation model override (any tier); empty uses that tier's default.
     raw_model = data.get("model")
     model = (raw_model.strip()
-             if (tier in ("fast", "chatgpt", "google", "claude")
-                 and isinstance(raw_model, str) and raw_model.strip())
+             if (isinstance(raw_model, str) and raw_model.strip())
              else None)
 
     run_id = uuid.uuid4().hex[:12]
@@ -3434,6 +3959,8 @@ def api_chat_stream():
             "model": "",
             "error": None,
             "started": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "tier": tier,
+            **context,
         }
         _trim_chat_streams_locked()
 
@@ -3475,12 +4002,55 @@ def _chat_store_error(e: chats.ChatStoreError):
     return jsonify({"error": e.message}), e.status
 
 
+def _state_in_vault() -> bool:
+    """State stored inside the vault (source run / checkout build) belongs to it,
+    whichever machine's absolute path tagged it — the vault syncs between OSes."""
+    try:
+        return paths.data_dir().resolve().is_relative_to(VAULT_ROOT.resolve())
+    except OSError:
+        return False
+
+
+def _chat_in_vault(obj: dict) -> bool:
+    return not obj.get("vault") or obj["vault"] == _vault_star_namespace() or _state_in_vault()
+
+
+def _chat_request_context(data: dict) -> dict:
+    """Use persisted attribution, never an arbitrary client-supplied folder."""
+    cid = data.get("chat_id")
+    if not cid:
+        return {}
+    obj = chats.load_chat(cid)
+    if obj is None or not _chat_in_vault(obj):
+        raise chats.ChatStoreError("No such chat in this vault.", 404)
+    return {"chat_id": cid, "area": obj.get("area") or "", "title": obj.get("title") or "Chat"}
+
+
+def _chat_validate_area(value) -> str:
+    area = chats.area_path(value)
+    if area and not _vault_star_available(area):
+        raise chats.ChatStoreError("Choose a folder visible in the vault map.", 400)
+    return area
+
+
 @app.route("/api/chats", methods=["GET", "POST"])
 def api_chats():
     """List conversation metadata (GET) or mint a new conversation (POST)."""
     if request.method == "POST":
-        return jsonify(chats.create_chat(tier=config.get("default_tier")))
-    return jsonify({"chats": chats.list_chats()})
+        data = request.get_json(silent=True)
+        if data is None:
+            data = {}
+        if not isinstance(data, dict):
+            raise chats.ChatStoreError("Chat must be an object.", 400)
+        return jsonify(chats.create_chat(tier=config.get("default_tier"),
+                                         area=_chat_validate_area(data.get("area", "")),
+                                         vault=_vault_star_namespace()))
+    items = [item for item in chats.list_chats() if _chat_in_vault(item)]
+    if "area" in request.args:
+        area = chats.area_path(request.args["area"])
+        items = [item for item in items if item["area"] == area
+                 or (area and item["area"].startswith(area + "/"))]
+    return jsonify({"chats": items})
 
 
 @app.route("/api/chats/<cid>", methods=["GET", "PUT", "DELETE"])
@@ -3488,7 +4058,7 @@ def api_chat_one(cid: str):
     """Fetch, replace, or delete one stored conversation."""
     if request.method == "GET":
         obj = chats.load_chat(cid)
-        if obj is None:
+        if obj is None or not _chat_in_vault(obj):
             return jsonify({"error": "No such chat."}), 404
         return jsonify(obj)
     if request.method == "DELETE":
@@ -3498,6 +4068,12 @@ def api_chat_one(cid: str):
         return jsonify({"error": "Chat must be an object."}), 400
     data["id"] = cid  # the URL is authoritative — a body id can't redirect the write
     existing = chats.load_chat(cid) or {}
+    if existing and not _chat_in_vault(existing):
+        raise chats.ChatStoreError("No such chat in this vault.", 404)
+    data.setdefault("area", existing.get("area") or "")
+    if data["area"] != (existing.get("area") or ""):
+        data["area"] = _chat_validate_area(data["area"])
+    data["vault"] = existing.get("vault") or _vault_star_namespace()
     data.setdefault("created", existing.get("created"))
     return jsonify(chats.save_chat(data))
 
@@ -3581,7 +4157,12 @@ def api_schedule_day():
     store = schedule.load_store()
     now = datetime.now()
     now_min = now.hour * 60 + now.minute if day == now.date() else None
-    plan = schedule.plan_day(day, store, _schedule_deadlines(), now_min)
+    learning = None
+    if day == now.date():
+        ql = quests.list_quests()
+        learning = study.queue(ql["quests"], ql["totals"], arcs.list_arcs(),
+                               today=day.isoformat(), bridge=arcs.bridge_pair(ql["quests"]))["items"]
+    plan = schedule.plan_day(day, store, _schedule_deadlines(), now_min, study=learning)
     return jsonify(dict(plan, rev=rev, google=schedule.google_status(store)))
 
 
@@ -3643,10 +4224,21 @@ Reply with ONLY one JSON object (no prose, no code fences) of this shape:
              "recall": [{"q": "learn stages only: a short-answer prompt", "a": "its correct answer, 1-3 sentences"}],
              "reward": "a short healthy break or a progress recap",
              "concept": "only when the assignment lists concept ids in [brackets]: the id this stage teaches"}],
- "backlog": ["optional side ideas that are not on the main path"]}
+ "backlog": ["optional side ideas that are not on the main path"],
+ "setup": {"stack": "one id from the Available stacks list, or empty when the work is not code",
+           "checks": [{"id": "short-kebab-id", "name": "label", "cmd": "one shell command run from the project root", "pass": "optional regex the output must contain", "timeout": 120}],
+           "stages": [{"checks": ["check ids that verify this stage"], "open": ["relative/file/paths to open for this stage"]}],
+           "files": [{"path": "relative/path/of/a/file the project needs", "purpose": "what the user will write there"}]}}
+
+Project setup (the "setup" object):
+- It configures the user's editor for the quest's project. Pick "stack" only from the Available stacks the user message lists; leave it empty for writing, reading or errands, and then leave checks and files empty too.
+- "checks" are commands that verify the work: the stack's test or build command, or a narrower one such as running one test file. Never invent tools the stack does not have. At most 6.
+- "stages" has one entry per stage, in the same order, naming which checks prove that stage and which files it touches.
+- "files" names the files the user will create, by purpose only. They are created empty with TODOs: never put code, solutions or answers in a purpose.
+- When the work needs a tool the stack doesn't provide (a simulator, a compiler, a GPU toolkit), the first checkpoint of the first stage that needs it is the exact install command for the user's machine (given in the user message) plus a one-line command that shows it works. Name the tool's real package; if you are unsure of an install command, point to the tool's official install page instead of guessing.
 
 Stage kinds:
-- "learn": the user must be able to produce this later without notes (a concept, method, proof technique, algorithm, definition an exam will test). Give it "predict" (a question they can guess at before the material, such as "what do you think the runtime is, and why?") and 1-3 "recall" prompts that are closed-notes and short-answer, never multiple choice: state the recurrence, write the invariant, solve a small case like the assignment's, explain why, or contrast it with a similar idea (how they differ, when each applies). Answers must come from the assignment or standard course material; if you are unsure of an answer, leave "a" empty rather than guess.
+- "learn": the user must be able to do this later without notes (a method, technique, algorithm, or idea an exam or a real project will need). Teach it by doing: its checkpoints are problems to solve, code to run, a model to train, or a result to measure, not reading, summarizing or defining terms. Give it "predict" (a guess about a result they are about to see, such as "what do you think happens to the loss if the learning rate doubles?") and 1-2 "recall" prompts that are closed-notes and short-answer, never multiple choice, and ask them to use the idea rather than recite it: solve a small case like the assignment's, predict an output, find the bug, or say which method applies and why. Answers must come from the assignment or standard course material; if you are unsure of an answer, leave "a" empty rather than guess.
 - "do": completion work where the output is the point (write up, format, submit, run, email, fill in). No predict, no recall.
 - One assignment usually mixes both, e.g. a lab is "learn how push/pop work" then "do: write and submit the tests". A pure errand is all "do".
 - "first": "example" for a learn stage that teaches a new multi-step procedure the user has likely not seen worked yet; otherwise "attempt".
@@ -3655,7 +4247,7 @@ Rules:
 - Each stage has 2-4 checkpoints, never more; split a bigger stage in two instead.
 - Each stage is one main quest of about 15-25 minutes, in dependency order. A small assignment is one stage; a large one is split into up to 8 stages by milestone.
 - Use actionable verbs: implement, solve, test, outline, compare, write, submit.
-- Studying: favor retrieval practice, solved problems, and self-checks over rereading. Debugging: isolate the bug, test a hypothesis, verify the fix. Research or writing: reward artifacts and decisions, not volume.
+- Studying: favor working problems, running code or models, and checking results over reading or summarizing. When the work involves code, models or data, every stage ends in something that runs or a number that was measured. Debugging: isolate the bug, test a hypothesis, verify the fix. Research or writing: reward artifacts and decisions, not volume.
 - If the task is vague, make the first stage produce a first deliverable that resolves the ambiguity.
 - Rewards: water, stretching, a walk, a snack, or a recap. Never games mid-block, never nicotine, excess caffeine, or other substances.
 - Never invent requirements, facts, or deadlines that are not in the assignment."""
@@ -3663,7 +4255,7 @@ Rules:
 QUEST_FORGE_REMINDER = ('Reply with ONLY the JSON object {"title", "course", "due", "summary", '
                         '"distraction", "stages": [{"quest", "kind", "first", "target_min", '
                         '"done_when", "starter", "predict", "checkpoints", "recall", "reward", "concept"}], '
-                        '"backlog"} - no prose before or after it.')
+                        '"backlog", "setup": {"stack", "checks", "stages", "files"}} - no prose before or after it.')
 
 QUEST_GUIDE_SYSTEM = """You are the user's quest guide inside Regalia, helping with one assignment that has been turned into small quests. Be concise and practical. Make the next useful action obvious and small.
 
@@ -3671,6 +4263,8 @@ How to help:
 - The active stage is either a LEARN stage (the user must be able to do this later without help) or a DO stage (completion work). The app tells you which, and for learn stages it sets a hint level. Follow it exactly, because getting the answer handed over in practice feels like learning but lowers later exam performance.
 - On a LEARN stage, be attempt-first: never give the solution, the final code, or the full derivation for the user's own problem above the current hint level. Help them produce it. When you do give the answer (level 4 only), end by asking them to explain why it works, or give one near-identical problem to do themselves.
 - On a DO stage, help directly and efficiently: the output is the point.
+- Favor doing over theory. Get the user solving a problem, running the code or model, or checking a result as early as possible, and explain only as much of the concept as the next step needs. Don't drill terminology, formal definitions or derivation details the task doesn't use; when their result is right and their reasoning is roughly right, move on instead of polishing the wording.
+- When the user wants more practice, give problems rather than more explanation: write one or two at the difficulty they ask for (a quick warm-up, a standard exercise, or a harder open problem), or find a published problem set (an open course's problem sets, textbook exercises, official library tutorials, Kaggle or Colab notebooks) and link it in the resources block.
 - Ground answers in the user's vault (lecture notes, course files) when relevant: search for and open the actual notes rather than guessing. Use the web for outside sources when that helps. Reading sources is not studying: after pointing to one, suggest closing it and recalling the key point.
 - Never invent file paths, URLs, citations, APIs, or facts. If you can't find something, say so.
 - If the user is stuck, shrink the next step until it can be started in under two minutes. If they got distracted, welcome them back neutrally and give the single next action - no lectures.
@@ -3691,6 +4285,27 @@ Only list vault files you actually opened or confirmed exist, and URLs you fetch
  "add_recall": [{"q": "a closed-notes short-answer prompt", "a": "its answer"}]}
 ```
 All keys are optional. Use "add_recall" when a concept came up that the user should be able to produce later. The user decides whether to apply it.
+3. When the user asks to see, draw, plot, graph, animate or visualize something, or a picture would make the idea click (geometry, functions, vectors and matrices, data structures, an algorithm stepping, data flowing through a system), add a fenced viz block. The app runs it as JavaScript in a sandboxed frame under your reply, with the globals below plus d3 v7 and KaTeX. It has no network and no imports.
+```viz
+// title: Ax as a combination of the columns
+const P = plane({x: [-4, 4], y: [-3, 3]});
+const x1 = slider('$x_1$', -2, 2, 1, 0.1), x2 = slider('$x_2$', -2, 2, 1, 0.1);
+draw(() => {
+  const a1 = [2, 1], a2 = [-1, 1];
+  const u = [x1() * a1[0], x1() * a1[1]], v = [x2() * a2[0], x2() * a2[1]];
+  P.vector(u, {label: '$x_1 a_1$', color: 'blue'});
+  P.vector(v, {from: u, label: '$x_2 a_2$', color: 'green'});
+  P.point([u[0] + v[0], u[1] + v[1]], {label: '$Ax$', color: 'accent'});
+});
+readout(() => `$x_1 = ${fmt(x1())},\\\\ x_2 = ${fmt(x2())}$`);
+```
+The kit:
+- plane({x: [min, max], y: [min, max], height}) returns P; a unit is square when the ranges are similar. Shapes: P.fn(x => y, {label, domain}), P.param(t => [x, y], [t0, t1]), P.point([x, y], {label}), P.vector([dx, dy], {from, label}), P.segment(a, b), P.line(a, b) (infinite), P.polygon(points), P.circle(center, r), P.area(f, [a, b], {g}) (shades between f and g, default 0), P.grid([[a, b], [c, d]]) (the integer grid under a 2x2 matrix, given by rows, with its basis vectors), P.text([x, y], str).
+- diagram({height}) returns D in pixel coordinates, 600 wide: D.box(x, y, w, h, label, {fill}), D.arrow([x1, y1], [x2, y2], {label, curve, dash}), D.text([x, y], str), D.circle([x, y], r, label), D.array(values, {highlight: {index: color}, pointers: {name: index}}), D.graph({nodes: [{id, label}], edges: [[from, to, label]], directed, layout: 'tree' | 'force' | 'circle', highlight: {id: color}}).
+- Controls return getters: slider(name, min, max, value, step), toggle(name, on), choice(name, options, value), button(name, fn), drag(P, [x, y], {label, snap}) (a point the user drags; returns [x, y]).
+- draw(() => ...) runs now and again whenever a control changes, first erasing what it drew last time; shapes drawn outside draw() stay. animate(t => ..., {duration, loop}) works the same with t in seconds and a play button. readout(() => str) is a live line, note(str) a caption, fmt(x, digits) formats numbers.
+- Every option object takes color: 'accent', 'blue', 'green', 'red', 'purple', 'muted', or 0-5. Labels and strings accept $...$ TeX; inside JS strings double each backslash ('$\\\\lambda_1$').
+Rules: start the block with a "// title:" line. One figure per block, at most two blocks per reply, under about 80 lines each. Compute positions in code from the math; never hand-place points that should be computed. When the idea has a parameter, make it interactive, and say in the reply what to change and what to notice. On a LEARN stage, a visualization shows the concept, never the answer to the user's own checkpoint or recall problem above the current hint level: use a different example, or let them find the value with a control. If the kit can't draw what was asked, say so instead of drawing something else.
 
 Today is {today}."""
 
@@ -3715,13 +4330,21 @@ QUEST_EXPLAIN_MODE = ("EXPLAIN MODE: teach exactly one reasoning step, the activ
                       "wasn't. Then give the step, building only on ideas they already hold (listed "
                       "under ARC CONTEXT when present) so it lands as obviously true, not merely "
                       "familiar: one short explanation, a concrete case, no wall of text. End with "
-                      "ONE check question that applies the step to a new case, and do not answer it. "
+                      "ONE small thing to do that applies the step to a new case (a problem to work, "
+                      "or a change to run and observe), and do not answer it. "
                       "Do not solve the stage's checkpoints or recall prompts.")
 
 _QUEST_FENCE = {
     name: re.compile(r"```" + name + r"[ \t]*\n([\s\S]*?)```", re.IGNORECASE)
     for name in ("resources", "quest")
 }
+# Visualizations the guide writes (```viz, raw JavaScript for static/vizkit.js).
+# The page runs them in a sandboxed, network-less frame (qxVizDoc in index.html).
+_QUEST_VIZ_FENCE = re.compile(r"```viz[ \t]*\n([\s\S]*?)```", re.IGNORECASE)
+_QUEST_VIZ_TITLE = re.compile(r"^\s*//\s*title:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+QUEST_VIZ_MAX = 2            # figures kept per reply
+QUEST_VIZ_CHARS = 20_000     # code per figure
+QUEST_VIZ_HISTORY = 3        # replies whose figure code the guide sees again
 # Vault-reading tools whose path argument names a file the model actually opened.
 _QUEST_READ_TOOLS = {"read_note": ("path", "note"), "read_file": ("path",),
                      "Read": ("file_path", "path")}
@@ -3794,6 +4417,32 @@ def _quest_attachments(q: dict, rids=None, origins=()) -> list[dict]:
     return out
 
 
+_MACHINE: list[str] = []
+
+
+def _machine_line() -> str:
+    """The user's machine in one line, for the forge: OS, WSL on Windows, and
+    an NVIDIA GPU if one answers. Install commands and checks can then fit the
+    machine, so tool setup isn't left to the learner. Probed once per process."""
+    if not _MACHINE:
+        import platform
+        import shutil
+        bits = [f"{platform.system()} {platform.release()}".strip()]
+        if sys.platform == "win32" and shutil.which("wsl"):
+            bits.append("WSL available")
+        if shutil.which("nvidia-smi") and not app.config.get("TESTING"):
+            try:
+                out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True,
+                                     timeout=5).stdout.splitlines()
+                name = out[0].split(":", 1)[1].split("(UUID")[0].strip() if out else ""
+                if name:
+                    bits.append("GPU: " + name)
+            except (OSError, subprocess.SubprocessError, IndexError):
+                pass
+        _MACHINE.append("; ".join(b for b in bits if b))
+    return _MACHINE[0]
+
+
 def _quest_forge_worker(qid: str, tier: str, model) -> None:
     try:
         q = quests.load_quest(qid)
@@ -3803,6 +4452,10 @@ def _quest_forge_worker(qid: str, tier: str, model) -> None:
         if q.get("due"):
             parts.append(f"Due (set by the user): {q['due']}")
         parts.append("Assignment:\n" + (q.get("assignment") or q.get("title") or ""))
+        stack_list = stacks.list_stacks(VAULT_ROOT)
+        parts.append("Available stacks: " + ("; ".join(
+            f"{s['id']} ({s['description'] or s['name']})" for s in stack_list) or "none"))
+        parts.append("The user's machine: " + _machine_line())
         atts = _quest_attachments(q, origins=("assignment",))
         if atts:
             parts.append("The assignment's own files are attached - read them.")
@@ -3828,7 +4481,14 @@ def _quest_forge_worker(qid: str, tier: str, model) -> None:
             plan = _quest_json(repair.get("reply"))
         if plan is None:
             raise quests.QuestStoreError("The model didn't return a readable plan.", 502)
-        quests.apply_plan(qid, plan)
+        q = quests.apply_plan(qid, plan, stack_ids=[s["id"] for s in stack_list])
+        if quest_projects.wants_project(q):
+            # A code quest gets its folder now, so Open in Regalia Code lands
+            # straight in a skeleton. Failing here must not fail the plan.
+            try:
+                quest_project_core(qid)
+            except (quest_projects.ProjectError, quests.QuestStoreError, OSError) as e:
+                print(f"[quests] couldn't scaffold the project for {qid}: {getattr(e, 'message', e)}")
     except router.RouterError as e:
         _quest_forge_fail(qid, e.message)
     except quests.QuestStoreError as e:
@@ -3894,7 +4554,20 @@ def _quest_split_fence(reply: str, name: str):
     return (reply[:match.start()] + reply[match.end():]).strip(), data
 
 
+def _quest_split_viz(reply: str) -> tuple[str, list[dict]]:
+    """Pull every ```viz block out of a reply -> (reply_without_them, figures)."""
+    figs = []
+    for m in _QUEST_VIZ_FENCE.finditer(reply or ""):
+        code = m.group(1).strip()
+        if code and len(figs) < QUEST_VIZ_MAX:
+            t = _QUEST_VIZ_TITLE.search(code)
+            figs.append({"title": (t.group(1).strip() if t else "Visualization")[:120],
+                         "code": code[:QUEST_VIZ_CHARS]})
+    return _QUEST_VIZ_FENCE.sub("", reply or "").strip(), figs
+
+
 def _quest_chat_finalize(qid: str, reply: str, steps: list, model_used: str) -> str:
+    reply, figs = _quest_split_viz(reply)
     reply, cited = _quest_split_fence(reply, "resources")
     reply, proposal = _quest_split_fence(reply, "quest")
     found: list[dict] = []
@@ -3940,9 +4613,9 @@ def _quest_chat_finalize(qid: str, reply: str, steps: list, model_used: str) -> 
     try:
         recs = quests.add_resources(qid, found) if found else []
         quests.append_chat(qid, {
-            "role": "assistant", "content": reply or "…(the model went quiet — try again)",
+            "role": "assistant", "content": reply or ("" if figs else "…(the model went quiet — try again)"),
             "model": model_used, "resources": list(dict.fromkeys(r["id"] for r in recs)),
-            "proposal": clean_proposal,
+            "proposal": clean_proposal, "viz": figs,
         })
     except quests.QuestStoreError:
         pass   # quest deleted mid-turn; the live reply still shows
@@ -4045,13 +4718,21 @@ def _quest_chat_history(q: dict, message: str) -> list[dict]:
     """Recent transcript as alternating turns (a failed turn can leave two user
     messages in a row; merge them rather than send an invalid sequence)."""
     out: list[dict] = []
-    for m in (q.get("chat") or [])[-24:] + [{"role": "user", "content": message}]:
-        if m.get("role") not in ("user", "assistant") or not str(m.get("content") or "").strip():
+    recent = (q.get("chat") or [])[-24:]
+    # The guide sees the code of its last few figures again, so "fix it" or
+    # "add a slider for b" can edit the figure; older ones show as a title.
+    with_code = {id(m) for m in [m for m in recent if m.get("viz")][-QUEST_VIZ_HISTORY:]}
+    for m in recent + [{"role": "user", "content": message}]:
+        content = str(m.get("content") or "")
+        for f in m.get("viz") or []:
+            content += (f"\n\n```viz\n{f.get('code', '')}\n```" if id(m) in with_code
+                        else f"\n\n(drew a figure: {f.get('title', '')})")
+        if m.get("role") not in ("user", "assistant") or not content.strip():
             continue
         if out and out[-1]["role"] == m["role"]:
-            out[-1]["content"] += "\n\n" + m["content"]
+            out[-1]["content"] += "\n\n" + content
         else:
-            out.append({"role": m["role"], "content": m["content"]})
+            out.append({"role": m["role"], "content": content})
     while out and out[0]["role"] != "user":
         out.pop(0)
     return out
@@ -4109,12 +4790,13 @@ def api_quests():
 
 @app.route("/api/quests/reviews", methods=["GET", "POST"])
 def api_quest_reviews():
-    """GET: every review card due today, interleaved, without answers. POST:
-    record a finished run's prediction vs result ({predicted, total, correct})."""
+    """GET: one run of review cards due today (at most study.REVIEW_RUN, most
+    overdue first), interleaved, without answers, plus `due` (all due today).
+    POST: record a finished run's prediction vs result ({predicted, total, correct})."""
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
         return jsonify(quests.record_run(data.get("predicted"), data.get("total"), data.get("correct")))
-    return jsonify({"cards": quests.due_reviews()})
+    return jsonify({"cards": quests.due_reviews(study.REVIEW_RUN), "due": len(quests.due_reviews())})
 
 
 @app.route("/api/quests/<qid>", methods=["GET", "PATCH", "DELETE"])
@@ -4154,8 +4836,100 @@ def api_quest_act(qid: str):
     if not isinstance(data, dict) or not isinstance(data.get("action"), str):
         return jsonify({"error": "Say which action."}), 400
     kw = {k: data[k] for k in ("stage", "checkpoint", "done", "proof", "text", "first", "recall",
-                               "grade", "card", "blank", "kind", "answer") if k in data}
-    return jsonify(quests.act(qid, data["action"], **kw))
+                               "grade", "card", "blank", "kind", "answer", "evidence", "source",
+                               "setup") if k in data}
+    if data["action"] == "set_setup":
+        kw["stack_ids"] = stacks.stack_ids(VAULT_ROOT)
+    out = quests.act(qid, data["action"], **kw)
+    if data["action"] == "finish" and (out.get("quest") or out).get("status") == "complete":
+        _study_prep_soon()      # an arc's next quest is forged while the clear screen shows
+    return jsonify(out)
+
+
+# ── Project stacks (Regalia Code setup templates) ────────────────────────────
+
+@app.errorhandler(stacks.StackError)
+def _stack_error(e: stacks.StackError):
+    return jsonify({"error": e.message}), e.status
+
+
+@app.route("/api/stacks")
+def api_stacks():
+    return jsonify({"stacks": stacks.list_stacks(VAULT_ROOT)})
+
+
+@app.route("/api/stacks/<stack_id>")
+def api_stack(stack_id: str):
+    return jsonify(stacks.load_stack(VAULT_ROOT, stack_id))
+
+
+# ── Quest project folders (quest_projects.py) ────────────────────────────────
+
+@app.errorhandler(quest_projects.ProjectError)
+def _project_error(e: quest_projects.ProjectError):
+    return jsonify({"error": e.message}), e.status
+
+
+_QUEST_PROJECT_LOCK = threading.Lock()   # forge worker and a click can race
+
+
+def _quest_marker(q: dict) -> dict | None:
+    """The .regalia/quest.json link Regalia Code and its bridge read, or None
+    while this server hasn't published a URL (then the editor writes it)."""
+    ident = dashboard_instances.identity(VAULT_ROOT)
+    if not str(ident.get("url") or "").startswith(("http://", "https://")):
+        return None
+    marker = {"version": 1, "questId": q["id"], "dashboardUrl": ident["url"],
+              "dashboardId": ident["dashboard_id"]}
+    if q.get("arc"):
+        marker["arcId"] = q["arc"]
+    return marker
+
+
+def quest_project_core(qid: str) -> dict:
+    """Make (or find) the quest's project folder under quests/, grouped by arc.
+    Idempotent: a recorded folder is reused, and missing skeleton files are
+    restored without touching existing ones."""
+    with _QUEST_PROJECT_LOCK:
+        q = quests.load_quest(qid)
+        if q.get("status") in ("forging", "error"):
+            raise quests.QuestStoreError("This quest is still being planned.", 409)
+        arc = None
+        if q.get("arc"):
+            try:
+                arc = arcs.load_arc(q["arc"])
+            except quests.QuestStoreError:
+                arc = None   # arc deleted: file the quest by course instead
+        listed = quests.list_quests()["quests"]
+        rel = (q.get("project") or {}).get("path") or ""
+        created = not rel
+        if created:
+            siblings = [s["project"] for s in listed
+                        if arc and s.get("arc") == arc["id"] and s.get("project")]
+            rel = quest_projects.plan_location(VAULT_ROOT, q, arc, siblings)
+        stack = None
+        stack_id = (q.get("setup") or {}).get("stack") or ""
+        if stack_id:
+            try:
+                stack = stacks.load_stack(VAULT_ROOT, stack_id)
+            except stacks.StackError:
+                stack = None
+        files = quest_projects.skeleton(q, stack=stack, marker=_quest_marker(q), arc=arc)
+        result = quest_projects.scaffold(VAULT_ROOT, rel, files)
+        if created:
+            quests.set_project(qid, rel)
+        if arc:
+            mine = [s if s["id"] != qid else {**s, "project": rel} for s in listed
+                    if s.get("arc") == arc["id"]]
+            quest_projects.write_arc_index(VAULT_ROOT, posixpath.dirname(rel), arc, mine)
+    _vault_changed()
+    return {**result, "created": created, "vault_root": str(VAULT_ROOT.resolve())}
+
+
+@app.route("/api/quests/<qid>/project", methods=["POST"])
+def api_quest_project(qid: str):
+    """Create or restore the quest's project folder; returns its vault path."""
+    return jsonify(quest_project_core(qid))
 
 
 @app.route("/api/quests/<qid>/files", methods=["POST"])
@@ -4286,7 +5060,7 @@ Rules:
 - 8 to 12 items, ordered from foundations (level 1) to the material just below the goal (level 3).
 - If the goal lists areas or priorities, cover every area with at least one question and give the first (highest-priority) areas two or three. Ask nothing about anything the goal says to skip.
 - Pitch questions to the background the learner describes: don't spend questions on what they clearly already do (say so in "why" if you include one to confirm it), and connect to their own projects where that makes a question concrete.
-- Test understanding, not vocabulary: what happens if, why, which follows, what is wrong with. A learner who only recognizes the words should not pass.
+- Test understanding, not vocabulary: what happens if, why, which follows, what is wrong with. A learner who only recognizes the words should not pass. Prefer questions about doing (what this code or setting outputs, what changes when a parameter does, which method to use on a concrete case) over definitions and fine conceptual distinctions.
 - Mostly "choice" with 4 options, where each wrong option is a misconception a real learner holds; "answer" is the 0-based index of the right one. Use "recall" for 2-4 items where recognizing the answer would be too easy.
 - Don't teach or test the goal itself in depth: that is what comes next.
 - If you are not sure of an answer, leave the question out. Never invent facts."""
@@ -4315,13 +5089,14 @@ Reply with ONLY one JSON object (no prose, no code fences):
 {"edge": "2-3 sentences: where their understanding stops, and the main misconception the probe showed",
  "sections": [{"id": "short-slug", "title": "short name", "why": "one line: what this section unlocks"}],
  "concepts": [{"id": "short-lowercase-slug", "section": "a section id", "kind": "learn",
-               "title": "short name", "claim": "the idea stated as one proposition the learner should come to see as obviously true",
+               "title": "short name", "claim": "one sentence: what the learner will be able to do, or the idea they will use",
                "premises": ["ids of the concepts this directly builds on"], "known": false, "minutes": 10, "outline": false,
                "capstone": false, "rubric": ["do concepts only: 3-5 observable criteria"]}]}
 
 Rules:
 - Sections follow the goal's own areas and priority order (1 to 8 sections). A short goal is one section.
-- Plan the FIRST section in full detail: every concept is one reasoning step, one claim that follows from its premises in a single move. Split anything that needs two moves. 6 to 15 concepts.
+- Plan the FIRST section in full detail: every learn concept is one skill or idea the learner will use, small enough to pick up in one sitting by working problems or running something. Keep it practical: merge fine conceptual distinctions the goal doesn't need, and leave out theory nothing later uses. 5 to 12 concepts.
+- Learning happens by doing. When the goal is built or run (code, models, experiments, data), make about a third of the section's concepts "do" projects, including small ones of 30-60 minutes between the learn concepts, not only the capstone. When the goal is mainly tested, keep the learn concepts and let problem sets carry the practice.
 - Every LATER section gets only 2 to 4 coarse concepts with "outline": true, naming its main steps and projects. It will be planned in detail when the learner gets there, with what they learned by then in view. Outline concepts may have premises in earlier sections.
 - "kind": "do" for a hands-on project the goal asks for (build, rebuild, train, measure, profile, compare): the claim says what gets built and what result shows it worked, "minutes" is its whole budget (30-240), and its premises are the ideas it applies. Everything else is "kind": "learn" with "minutes" 5-25.
 - Every do concept has a "rubric": 3-5 criteria a finished project can be checked against, each observable in the result (a test passes, a number is within a bound, a plot shows X, a written comparison names Y), never "understands X" or "is good". Learn concepts have no rubric.
@@ -4342,7 +5117,7 @@ Reply with ONLY one JSON object (no prose, no code fences):
                "capstone": false, "rubric": ["do concepts only: 3-5 observable criteria"]}]}
 
 Rules:
-- 6 to 15 concepts covering everything the outline named, each one reasoning step (one claim, one move from its premises). "kind": "do" for the section's hands-on projects (minutes 30-240, claim says what gets built and what result shows it worked); learn concepts take 5-25 minutes.
+- 5 to 12 concepts covering everything the outline named, each a skill or idea the learner will use, picked up in one sitting by working problems or running something; merge fine conceptual distinctions the goal doesn't need. "kind": "do" for hands-on projects (minutes 30-240, claim says what gets built and what result shows it worked); learn concepts take 5-25 minutes. When the goal is built or run, about a third of the concepts are do projects, small ones (30-60 minutes) as well as the capstone.
 - Every do concept has a "rubric" of 3-5 criteria observable in the finished result (a test passes, a number is within a bound, a written comparison names Y), never "understands X".
 - End the section with exactly one "capstone": true do concept: a whole task in the goal's real setting that needs most of this section's concepts at once (premises name at least 3 of them), and may reuse earlier sections' work. If the goal is mainly tested rather than built, the capstone is the whole task it is tested on (a full mixed problem set worked under time, every step justified). Where the outline already names a closing project, make that the capstone.
 - Build on what the learner holds: premises may name any concept in the current map, especially done or known ones. Re-teach nothing that is done; where an earlier concept is shaky (low strength), add a short bridging step instead of assuming it.
@@ -4364,15 +5139,16 @@ Reply with ONLY one JSON object (no prose, no code fences):
 Research first, if you have web tools (web_search and fetch_url, or WebSearch and WebFetch): for each due concept, look up how publicly available university courses teach and test it. Prefer MIT OpenCourseWare (ocw.mit.edu) problem sets, recitations and exams, then the open course pages of universities like Stanford, Berkeley and CMU. Search, open the most relevant course or problem-set page, and use what you find as the model for the problem. If search returns nothing, open the page of a course you know teaches the idea directly (for example its ocw.mit.edu course page). Keep it short: a few searches and a few page opens in total, then write the JSON.
 
 Levels: the brief gives each concept the level to write at (it climbs as the learner gets that level right and drops back after a miss). Write the problem at that level and label it with "level" and "type":
-- apply: use the idea in a new case. Types: calculate, predict (what happens if), derive, debug (find the bug in a short program or computation). For a concept going well (strength 75%+), combine it with an idea it builds on.
-- analyze: take ideas apart and relate them. compare: two cases or two solution methods side by side; ask what they share and why the same idea governs both, then for the one difference that matters. which-applies: a situation where the concept OR one of the "could be confused with" ideas from the brief applies; the learner names which, and why the other does not fit. connect: explain how the claim follows from the ideas it builds on, or what breaks if one premise fails.
+- apply: use the idea in a new case. Types: run (run a short program or model with one stated change and report what happened: a number, a plot's shape, an error), implement (write a short function or script that does a stated job and check it on a given input), calculate, predict (what happens if), derive, debug (find the bug in a short program or computation). For a concept going well (strength 75%+), combine it with an idea it builds on.
+- analyze: take ideas apart and relate them. experiment: vary one thing (a parameter, the data, the method), run both versions, and explain the difference in the results. compare: two cases or two solution methods side by side; ask what they share and why the same idea governs both, then for the one difference that matters. which-applies: a situation where the concept OR one of the "could be confused with" ideas from the brief applies; the learner names which, and why the other does not fit. connect: explain how the claim follows from the ideas it builds on, or what breaks if one premise fails.
 - evaluate: judge work against criteria. critique: show a short worked solution (by "a student") with exactly one plausible error that a real learner makes; the learner finds it, explains why it is wrong, and fixes it; the error must be in the reasoning, not a typo. choose: two approaches to one task with stated criteria (cost, accuracy, robustness); the learner picks one and defends it, naming when the other would win.
-- create: produce something new under constraints. design: a small design (an algorithm, a matrix, a test, an experiment, a controller setting) that must meet stated constraints; any design meeting them is right, so the solution shows one and the points are the constraints. pose: write a problem that needs this idea and could not be solved without it, then solve it; the points say what makes such a problem valid.
+- create: produce something new under constraints. build: a small working program, model or setup that meets stated constraints; the learner reports what they built and the result that shows it works. design: a small design (an algorithm, a matrix, a test, an experiment, a controller setting) that must meet stated constraints; any design meeting them is right, so the solution shows one and the points are the constraints. pose: write a problem that needs this idea and could not be solved without it, then solve it; the points say what makes such a problem valid.
 - Higher levels still need the idea itself: a problem the learner can do without the concept is a bad problem at any level.
 
 Rules:
 - One problem per due concept (at most 4). Each targets its concept at its level. For a shaky concept keep it to that one idea.
-- Problems take 2-6 minutes by hand (up to 10 for evaluate and create): a short derivation, a prediction, a small calculation, a comparison, a flawed solution to fix, a design under constraints. Not multiple choice, not "define X".
+- Problems take 2-10 minutes (up to 20 for run, implement, experiment and build): something to run, a short program, a prediction to check, a small calculation, a comparison, a flawed solution to fix, a design under constraints. Not multiple choice, not "define X".
+- Prefer problems the learner works or runs over ones they explain. When the goal involves code, models or data, at least half the problems are run, implement, experiment or build, with exact inputs, small enough to run on a laptop with tools the goal already uses; their "points" name the observable result.
 - "points" are what grading checks, so make each one checkable: for compare, the shared principle and the difference that matters; for critique, the error, why it's wrong, and the fix; for choose, the deciding criterion and the case where the other option wins; for design and pose, the constraints any valid answer meets.
 - Model problems on that university course material: match the kind of problem and the rigor those courses use, but write your own problem with its own setting rather than copying one. Without web tools, draw on what you know of such courses.
 - "sources" lists the 1-3 pages a problem is modeled on, only ones your research actually opened or found, with their real URLs. Leave it empty if you had no web tools or found nothing useful. Never name a course, lecture or problem you did not find.
@@ -4381,6 +5157,35 @@ Rules:
 
 ARC_PRACTICE_REMINDER = ('Reply with ONLY the JSON object {"problems": [{"concepts", "level", "type", "q", '
                          '"solution", "points", "hints", "sources"}]} - no prose before or after it.')
+
+ARC_SET_SYSTEM = """You put together a problem set for a learner working through a long learning arc. They learn by doing: the set is how they practise and pick up its concepts, so it favors working problems, running code and models, and measuring results over explaining definitions.
+
+Reply with ONLY one JSON object (no prose, no code fences):
+{"problems": [{"concepts": ["ids this problem exercises"], "level": "apply | analyze | evaluate | create",
+               "type": "one of the level's types the brief lists", "q": "the full problem statement, workable without opening any page",
+               "solution": "a worked solution, step by step (code and its expected output where it runs)",
+               "points": ["2-4 checkable things a correct answer contains"],
+               "hints": ["a nudge that points where to look", "the next step, still not the answer"],
+               "sources": [{"title": "course, book or site and the page's name", "url": "a page your research opened or found"}]}]}
+
+Complexity (the brief names one, with how many problems and which levels):
+- warmup: short single-idea problems (3-8 minutes): run a given snippet with one change, plug numbers into a method, predict a result and check it. A first contact with an idea should feel doable.
+- standard: problems of 10-25 minutes: implement a short function, run an experiment comparing two settings, solve a multi-step problem, debug something broken.
+- challenge: one or two open problems of 30-90 minutes: build a small working thing under constraints, reproduce a known result, or a hard multi-concept problem of the kind a real course or competition sets.
+
+Source (the brief names one):
+- make: write the problems yourself. If you have web tools, a few searches for how open courses (MIT OpenCourseWare, Stanford, Berkeley, CMU) or well-known tutorials exercise the idea help match real rigor; cite only pages you opened.
+- find: search for existing published problems first: open-course problem sets and exams (MIT OpenCourseWare and similar), textbook exercises, official library tutorials and exercises, Kaggle or Colab notebooks, well-known exercise collections. Open the pages, pick problems that fit the concepts and complexity, and restate each one fully in "q" (adapted to the learner's setting where that helps). Every problem's "sources" names the page it came from; a problem without a found source is dropped. Write the solution yourself when the page has none, and make sure it is right. Keep the research short: a few searches and page opens, then the JSON.
+
+Rules:
+- Each problem targets at least one listed concept by id. Concepts "being learned now" or "next up" get problems that teach through doing: concrete, with a setup or starter code where it helps.
+- When the goal involves code, models or data, most problems are run, implement, experiment or build: exact inputs, small enough to run on a laptop with tools the goal already uses, and "points" that name the observable result (the number, the plot's shape, the test that passes). The learner pastes code and output as the attempt.
+- Ask for the use of an idea, not its definition. Not multiple choice.
+- Ground settings in the learner's goal and projects where you can.
+- If you're not sure of a solution, use a different problem. Never invent facts, courses or URLs."""
+
+ARC_SET_REMINDER = ('Reply with ONLY the JSON object {"problems": [{"concepts", "level", "type", "q", '
+                    '"solution", "points", "hints", "sources"}]} - no prose before or after it.')
 
 ARC_GRADE_SYSTEM = """You grade one practice attempt in a learning arc against a reference solution. You see the problem, the solution, its key points, the learner's attempt, their thinking out loud, and how many hints they used.
 
@@ -4391,6 +5196,7 @@ Rules:
 - "got": the attempt reaches a correct result by sound reasoning, even if it's worded differently or skips routine algebra. "partly": the right idea with a real gap or error. "missed": the wrong idea, or nothing usable.
 - Judge the reasoning, and use the thinking to see it: a right final answer from a wrong method is "partly"; a slip in arithmetic with the right method is "got" if the method is clearly right.
 - The problem's level changes what "correct" means. For analyze, evaluate and create, grade against the key points as a checklist, one by one: "got" when every point is met, "partly" when at least half are, "missed" otherwise. A design or posed problem that differs from the reference but meets every point is "got"; the reference is one valid answer, not the only one. A critique that fixes the result without naming why the original step was wrong is "partly".
+- For run, implement, experiment and build problems the attempt is usually code and its output. You cannot run it: judge whether the code does the job and whether the reported result matches what the points expect. A working result explained loosely is "got"; don't mark down imprecise terminology when the work is right.
 - Feedback is about the task, not the person: what was right, the specific gap or error, and the fix. Name any point that was missed. No praise of ability, no lecture. Don't restate the whole solution: the app shows it next."""
 
 ARC_GRADE_REMINDER = 'Reply with ONLY the JSON object {"grade", "feedback"} - no prose before or after it.'
@@ -4424,6 +5230,7 @@ ARC_DEEPEN_SYSTEM += MATH_NOTATION
 ARC_PLAN_SYSTEM += MATH_NOTATION
 ARC_SECTION_SYSTEM += MATH_NOTATION
 ARC_PRACTICE_SYSTEM += MATH_NOTATION
+ARC_SET_SYSTEM += MATH_NOTATION
 ARC_GRADE_SYSTEM += MATH_NOTATION
 ARC_PROJECT_SYSTEM += MATH_NOTATION
 
@@ -4572,7 +5379,7 @@ def _arc_tier(raw) -> str:
     return tier if tier in router.TIERS else (config.get("default_tier") or "fast")
 
 
-def _arc_head(a: dict) -> list[str]:
+def _arc_head(a: dict, elsewhere: bool = False) -> list[str]:
     parts = [f"Today is {date.today().isoformat()}.", "Goal: " + a["goal"]]
     if a.get("course"):
         parts.append("Course: " + a["course"])
@@ -4581,13 +5388,20 @@ def _arc_head(a: dict) -> list[str]:
     notes = _arc_vault_context(a)
     if notes:
         parts.append(notes)
+    if elsewhere:
+        # Probes and plans see what other arcs already taught, so a shared
+        # prerequisite is checked once and built on instead of taught twice.
+        held = arcs.learned_elsewhere(a["id"])
+        if held:
+            parts.append("Already learned in the learner's other arcs (spend at most one probe question "
+                         "confirming any of these, and plan them as known when the probe agrees):\n" + held)
     return parts
 
 
 def _arc_probe_worker(aid: str, tier: str, model) -> None:
     def body():
         a = arcs.load_arc(aid)
-        arcs.apply_probe(aid, _arc_model_json(ARC_PROBE_SYSTEM, "\n\n".join(_arc_head(a)),
+        arcs.apply_probe(aid, _arc_model_json(ARC_PROBE_SYSTEM, "\n\n".join(_arc_head(a, elsewhere=True)),
                                               ARC_PROBE_REMINDER, "items", tier, model, 6000))
     _arc_job(aid, "probe", body)
 
@@ -4595,7 +5409,7 @@ def _arc_probe_worker(aid: str, tier: str, model) -> None:
 def _arc_deepen_worker(aid: str, tier: str, model) -> None:
     def body():
         a = arcs.load_arc(aid)
-        parts = _arc_head(a) + ["Probe so far:\n" + arcs.probe_report(a)]
+        parts = _arc_head(a, elsewhere=True) + ["Probe so far:\n" + arcs.probe_report(a)]
         arcs.apply_probe(aid, _arc_model_json(ARC_DEEPEN_SYSTEM, "\n\n".join(parts),
                                               ARC_DEEPEN_REMINDER, "items", tier, model, 4000),
                          append=True)
@@ -4605,7 +5419,7 @@ def _arc_deepen_worker(aid: str, tier: str, model) -> None:
 def _arc_plan_worker(aid: str, tier: str, model, note: str, section: str = "") -> None:
     def body():
         a = arcs.load_arc(aid)
-        parts = _arc_head(a) + ["Probe results:\n" + (arcs.probe_report(a) or "(no probe)")]
+        parts = _arc_head(a, elsewhere=True) + ["Probe results:\n" + (arcs.probe_report(a) or "(no probe)")]
         if a.get("edge"):
             parts.append("Where their understanding stopped: " + a["edge"])
         if section:
@@ -4665,6 +5479,28 @@ def _arc_practice_worker(aid: str, picked: list, tier: str, model) -> None:
     _arc_job(aid, "practice", body)
 
 
+def _arc_set_worker(aid: str, picked: list, pset: dict, tier: str, model) -> None:
+    """A problem set the learner asked for. "find" must research (its problems
+    keep only sources the research turned up); "make" researches if it can."""
+    def body():
+        a = arcs.load_arc(aid)
+        prompt = "\n\n".join(_arc_head(a) + [arcs.problem_set_brief(a, picked, pset)])
+        try:
+            got = _arc_research(ARC_SET_SYSTEM, prompt + "\n\n" + ARC_SET_REMINDER, tier, model, 8000)
+        except router.RouterError:
+            if pset["source"] == "find":
+                raise
+            got = None
+        if pset["source"] == "find" and not got:
+            raise router.RouterError("Finding problem sets needs a writer that can search the web. "
+                                     "Pick another writer, or have the model write the set.", 400)
+        reply, seen = got or (None, [])
+        data = _arc_model_json(ARC_SET_SYSTEM, prompt, ARC_SET_REMINDER, "problems", tier, model, 8000,
+                               first=reply or None)
+        arcs.apply_practice(aid, data, [c["id"] for c in picked], seen=arcs.seen_urls(seen), pset=pset)
+    _arc_job(aid, "practice", body)
+
+
 def _arc_grade_worker(aid: str, rid: str, xid: str, tier: str, model) -> None:
     def body():
         a = arcs.load_arc(aid)
@@ -4710,11 +5546,15 @@ def api_arcs():
         rev = quests.revision()
         return jsonify({"arcs": arcs.list_arcs(), "rev": rev})
     data = request.get_json(silent=True) or {}
+    # {"queue": true} parks the arc in the queue: study prep writes its probe
+    # when a focus slot opens (arcs.promote_queued).
     a = arcs.create_arc(data.get("goal", ""), title=data.get("title", ""),
                         course=data.get("course", ""), due=data.get("due", ""),
-                        pace=data.get("pace", 4))
-    _arc_start(_arc_probe_worker, a["id"], _arc_tier(data.get("tier")),
-               (data.get("model") or "").strip() or None)
+                        pace=data.get("pace", 4), status="queued" if data.get("queue") else "active",
+                        rank=data.get("rank", 0))
+    if a["status"] == "active":
+        _arc_start(_arc_probe_worker, a["id"], _arc_tier(data.get("tier")),
+                   (data.get("model") or "").strip() or None)
     return jsonify(arcs.load_view(a["id"]))
 
 
@@ -4726,8 +5566,10 @@ def api_arc_one(aid: str):
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
             return jsonify({"error": "Arc payload must be an object."}), 400
-        arcs.update_arc(aid, **{k: data[k] for k in ("title", "course", "due", "pace", "status", "goal")
+        arcs.update_arc(aid, **{k: data[k] for k in ("title", "course", "due", "pace", "status", "goal", "rank")
                                 if k in data})
+        if "status" in data:
+            _study_prep_soon()      # a started arc gets its probe without waiting for the tick
     out = arcs.load_view(aid)
     out["notes"] = _arc_linked_notes(out)
     return jsonify(out)
@@ -4738,7 +5580,9 @@ def api_arc_act(aid: str):
     """Probe answers, plan edits and practice answers (arcs.act), plus the model
     jobs: reprobe · deepen (a follow-up probe round) · plan (end the probe, or
     re-plan with {note}; {section} plans one section in detail) · next (forge
-    the next quest) · practice (write a practice run; {ahead} if none is due).
+    the next quest) · practice (write a practice run; {ahead} if none is due) ·
+    problem_set (a requested set: {complexity} warmup|standard|challenge,
+    {source} make|find, optional {concepts}).
     A practice answer starts its grading job here too, and a project_submit
     (rubric self-marks + evidence) starts its review; project_regrade retries it."""
     data = request.get_json(silent=True)
@@ -4778,6 +5622,12 @@ def api_arc_act(aid: str):
         _, picked = arcs.start_practice(aid, ahead=bool(data.get("ahead")))
         _arc_start(_arc_practice_worker, aid, picked, tier, model)
         return jsonify({"arc": arcs.load_view(aid)})
+    if action == "problem_set":
+        concepts = data.get("concepts") if isinstance(data.get("concepts"), list) else None
+        _, picked, pset = arcs.start_problem_set(aid, str(data.get("complexity") or ""),
+                                                 str(data.get("source") or ""), concepts)
+        _arc_start(_arc_set_worker, aid, picked, pset, tier, model)
+        return jsonify({"arc": arcs.load_view(aid)})
     if action == "regrade":
         x = arcs.practice_problem(arcs.load_arc(aid), data.get("run"), data.get("problem"))
         if not x.get("attempted_at") or x.get("blank"):
@@ -4795,7 +5645,7 @@ def api_arc_act(aid: str):
     kw = {k: data[k] for k in ("probe", "choice", "text", "dont_know", "confidence", "thinking",
                                "grade", "concept", "title", "claim", "known", "premises", "kind",
                                "run", "problem", "blank", "rubric", "capstone", "minutes",
-                               "evidence", "marks", "reflection") if k in data}
+                               "evidence", "marks", "reflection", "section", "missed") if k in data}
     if action == "project_submit":
         # Claim the review job first so a double submit can't review twice.
         arcs.claim_job(aid, "review", concept=data.get("concept"))
@@ -4822,9 +5672,209 @@ def api_arc_act(aid: str):
             out["arc"] = arcs.load_view(aid)
         out["arc"]["job"] = arcs.load_arc(aid).get("job")
         return jsonify(out)
-    return jsonify(arcs.act(aid, action, **kw))
+    out = arcs.act(aid, action, **kw)
+    if action == "accept":
+        _study_prep_soon()      # the first quest is forged right away
+    return jsonify(out)
+
+# ── Study: Today's queue + prep ──────────────────────────────────────────────
+# study.py orders what to do next across every arc and quest; arcs.py decides
+# what prep should write ahead (prep_candidates) and starts queued arcs when a
+# focus slot opens (promote_queued). This runs those jobs on the study tier, a
+# few at a time, so the next quest, practice run, section plan or probe is
+# already written when the learner reaches it. It runs when the page asks for
+# the queue, soon after a change it could unblock, and on a slow tick (for
+# practice that comes due overnight). Tests never start the tick.
+
+_STUDY_LOCK = threading.Lock()
+_STUDY_STATE = {"last": 0.0, "pending": False, "ticker": False}
+_STUDY_THROTTLE = 15          # seconds between prep passes
+_STUDY_MAX_JOBS = 2           # arc jobs running at once (prep's and the learner's)
+_STUDY_TICK = 600             # seconds between background passes
+
+
+def _study_tier() -> str:
+    t = str(config.get("study_tier") or "").strip().lower()
+    return t if t in router.TIERS else _arc_tier(None)
+
+
+def _study_start(c: dict, tier: str) -> None:
+    aid, kind, tries = c["arc"], c["kind"], c.get("tries", 0)
+    if kind == "probe":
+        arcs.claim_job(aid, "probe", tries=tries)
+        _arc_start(_arc_probe_worker, aid, tier, None)
+    elif kind == "plan":
+        arcs.claim_job(aid, "plan", tries=tries)
+        _arc_start(_arc_plan_worker, aid, tier, None, "", "")
+    elif kind == "section":
+        arcs.claim_job(aid, "plan", section=c["section"], tries=tries)
+        _arc_start(_arc_plan_worker, aid, tier, None, "", c["section"])
+    elif kind == "next":
+        a, picked = arcs.start_next(aid, tries=tries)
+        _arc_start(_arc_quest_worker, aid, a, picked, tier, None)
+    elif kind == "practice":
+        _, picked = arcs.start_practice(aid, tries=tries)
+        _arc_start(_arc_practice_worker, aid, picked, tier, None)
+
+
+def _study_prep(throttle: bool = True, handoff: bool = True) -> list[dict]:
+    """One prep pass: start queued arcs that have room, then start the most
+    useful prep jobs up to the concurrency cap. Returns the jobs started."""
+    if not config.get("study_autoprep"):
+        return []
+    now = time.time()
+    with _STUDY_LOCK:
+        if throttle and now - _STUDY_STATE["last"] < _STUDY_THROTTLE:
+            return []
+        _STUDY_STATE["last"] = now
+        if not quests.prep_lease(handoff):   # another live instance runs prep
+            return []
+        started = []
+        arcs.promote_queued()
+        running = sum(1 for a in arcs.list_arcs() if (a.get("job") or {}) and not a["job"].get("error"))
+        # A next-quest job hands off to the quest forge on its own thread, so
+        # forging quests are model calls in flight too.
+        running += sum(1 for q in quests.list_quests()["quests"] if q.get("status") == "forging")
+        room = _STUDY_MAX_JOBS - running
+        tier = _study_tier()
+        for cand in arcs.prep_candidates(now=now):
+            if room <= 0:
+                break
+            try:
+                _study_start(cand, tier)
+            except quests.QuestStoreError:
+                continue        # raced with the learner or nothing to do after all
+            started.append(cand)
+            room -= 1
+    return started
+
+
+def _study_prep_soon() -> None:
+    """Run a prep pass now, or as soon as the throttle allows (one pending)."""
+    if not config.get("study_autoprep") or app.config.get("TESTING"):
+        return
+    wait = _STUDY_THROTTLE - (time.time() - _STUDY_STATE["last"])
+    if wait <= 0:
+        threading.Thread(target=_study_prep_safe, daemon=True).start()
+    elif not _STUDY_STATE["pending"]:
+        _STUDY_STATE["pending"] = True
+
+        def later():
+            _STUDY_STATE["pending"] = False
+            _study_prep_safe()
+        t = threading.Timer(wait + 0.5, later)
+        t.daemon = True     # never holds up shutdown
+        t.start()
+
+
+def _arc_notes_sync() -> list[str]:
+    """Write newly learned arc concepts into the vault as notes (arc_notes.py,
+    under the `arc_notes_dir` setting; empty turns it off). Never under
+    TESTING, so the suite can't write into the real vault."""
+    if app.config.get("TESTING"):
+        return []
+    try:
+        return arc_notes.sync(VAULT_ROOT, str(config.get("arc_notes_dir") or ""))
+    except Exception as e:  # noqa: BLE001 — notes must never break Today
+        print(f"[study] arc notes failed: {e}")
+        return []
+
+
+def _study_prep_safe(handoff: bool = True) -> None:
+    """`handoff=False` is the idle ticker: it never takes prep from a live
+    instance that holds it (quests.prep_lease)."""
+    try:
+        _study_prep(handoff=handoff)
+    except Exception as e:  # noqa: BLE001 — prep must never take the app down
+        print(f"[study] prep failed: {e}")
+
+
+_PROCESS_START = time.time()
+
+
+def _study_recover() -> None:
+    """Once per server process: model jobs and forges left running by a previous
+    process (a reload or a closed window) have no thread anymore. Arc jobs are
+    marked interrupted, which prep retries at once; quest forges restart, or
+    show Retry when prep is off."""
+    arcs.fail_interrupted(_PROCESS_START)
+    for qid in quests.interrupted_forges(_PROCESS_START):
+        try:
+            if config.get("study_autoprep"):
+                quests.set_forging(qid)          # this process owns the forge now
+                quest_forge_start(qid, _study_tier())
+            else:
+                quests.set_forging(qid, error="Interrupted when the app restarted.")
+        except quests.QuestStoreError:
+            pass
+
+
+def _study_ticker_start() -> None:
+    if _STUDY_STATE["ticker"] or app.config.get("TESTING"):
+        return
+    _STUDY_STATE["ticker"] = True
+    try:
+        _study_recover()
+    except Exception as e:  # noqa: BLE001 — recovery must never take the app down
+        print(f"[study] recovery failed: {e}")
+
+    def tick():
+        while True:
+            time.sleep(_STUDY_TICK)
+            _study_prep_safe(handoff=False)
+    threading.Thread(target=tick, daemon=True).start()
+
+
+@app.route("/api/study", methods=["GET", "POST"])
+def api_study():
+    """GET: today's queue across arcs and quests (runs a prep pass first).
+    POST {autoprep, tier}: turn prep on or off, or pick its tier."""
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        changes = {}
+        if "autoprep" in data:
+            changes["study_autoprep"] = bool(data["autoprep"])
+        if "tier" in data:
+            changes["study_tier"] = str(data["tier"] or "")
+        try:
+            config.update(changes)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+    _study_ticker_start()
+    try:
+        started = _study_prep(throttle=request.method == "GET")
+    except quests.QuestStoreError:
+        started = []
+    _arc_notes_sync()
+    rev = quests.revision()
+    ql = quests.list_quests()
+    out = study.queue(ql["quests"], ql["totals"], arcs.list_arcs(),
+                      autoprep=bool(config.get("study_autoprep")), today=quests._today().isoformat(),
+                      bridge=arcs.bridge_pair(ql["quests"]))
+    since = time.time() - 7 * 86400
+    rw = quests.week_reviews(since)
+    out["week"] = dict(arcs.week(since), reviews=rw["reviews"], review_right=rw["right"])
+    out["calibration"] = arcs.calibration(time.time() - 30 * 86400)
+    out.update(rev=rev, autoprep=bool(config.get("study_autoprep")),
+               tier=str(config.get("study_tier") or ""), started=len(started))
+    return jsonify(out)
+
+
+@app.route("/api/study/bridge", methods=["POST"])
+def api_study_bridge():
+    """Write the offered bridge project (arcs.bridge_pair) as a quest."""
+    pair = arcs.bridge_pair(quests.list_quests()["quests"])
+    if not pair:
+        return jsonify({"error": "No bridge project is due right now."}), 409
+    q = quests.create_quest(arcs.bridge_brief(pair["arcs"]), title="Bridge · " + " × ".join(pair["titles"])[:110],
+                            source="bridge", bridge=pair["arcs"])
+    quest_forge_start(q["id"], _study_tier())
+    return jsonify({"quest": q["id"]})
+
 
 if __name__ == "__main__":
+    if os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        dashboard_instances.publish("http://127.0.0.1:5000", VAULT_ROOT)
     print(f"Dashboard running at http://localhost:5000  (vault: {VAULT_ROOT})")
     # threaded=True: the UI polls several endpoints concurrently (chat stream
     # status, vault-revision sync, per-view data loads) — a single-threaded dev

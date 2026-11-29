@@ -99,6 +99,8 @@ DEFAULT_INBOX_LIMIT = 25     # messages shown in a list view by default
 MAX_INBOX_LIMIT = 100        # hard cap so a tool/route can't ask for the world
 SEARCH_LIMIT = 25            # results for a search query
 BODY_MAX_CHARS = 20000       # truncate huge message bodies for tool/UI consumption
+HTML_MAX_CHARS = 1_500_000   # formatted body for the reader (markup only, before images)
+INLINE_IMAGE_MAX_BYTES = 8_000_000   # total cid: images embedded per opened message
 INBOX_CACHE_TTL = 120        # seconds to cache an inbox listing (per account+query)
 HTTP_TIMEOUT = 20            # seconds for any single Graph/Gmail HTTP call
 

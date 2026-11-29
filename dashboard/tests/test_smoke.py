@@ -80,12 +80,16 @@ class RouteSmokeTests(unittest.TestCase):
             self.assertEqual(asset.status_code, 200)
             asset.close()
 
-    def test_markdown_inspector_includes_local_pdf_preview(self):
+    def test_browse_inspector_opens_and_reveals_instead_of_pdf(self):
+        # The print-to-PDF preview was replaced by Open (Markdown, default app)
+        # and Open in Explorer (any item), also reachable by right-clicking the tree.
         body = self.client.get("/").get_data(as_text=True)
-        for marker in ('class="vi-pdf"', "vaultPdfPreview(node, pdf._markdown)",
-                       "@page { size: A4", "Download / Save as PDF",
-                       "node.extension === '.md'"):
+        for marker in ('class="vi-btn vi-open"', 'class="vi-btn vi-reveal"',
+                       "vaultOpenExternally(node, true)", "node.extension === '.md'",
+                       "row.addEventListener('contextmenu'", "vaultWireTreeDrag(row, node)"):
             self.assertIn(marker, body)
+        for gone in ("vaultPdfPreview", "Download / Save as PDF", "vi-pdf"):
+            self.assertNotIn(gone, body)
 
     def test_index_includes_manual_vault_refresh_controls(self):
         body = self.client.get("/").get_data(as_text=True)
@@ -95,11 +99,22 @@ class RouteSmokeTests(unittest.TestCase):
             "vaultFetchJson('/api/tasks')",
             "vaultFetchJson('/api/recent-folders')",
             "cache: 'no-store'",
-            "vaultLoadMap(true)",
-            "previousExpanded",
+            "vaultLoadMap(true, true)",          # Refresh re-fingerprints first
+            "filter(id => !vaultGraph.missing.has(id))",   # keeps expansion
             "previousSelected",
         ):
             self.assertIn(marker, body)
+
+    def test_browse_loads_on_demand(self):
+        # Browse must never pull the whole map: it asks for open folders,
+        # links, search hits and the folder list separately.
+        body = self.client.get("/").get_data(as_text=True)
+        for marker in ("fetch('/api/vault-map/slice'", "fetch('/api/vault-links'",
+                       "'/api/vault-search?q='", "fetch('/api/vault-folders'",
+                       "if (!vaultGraph.loading && !vaultAllOpenLoaded()) vaultLoadMap();",
+                       'id="stg-vault-ignore"', 'id="stg-vault-gitignore"'):
+            self.assertIn(marker, body)
+        self.assertNotIn("fetch('/api/vault-map', {", body)
 
     def test_index_wires_live_vault_sync(self):
         # Without these the UI is back to needing a restart (or a manual
@@ -125,7 +140,7 @@ class RouteSmokeTests(unittest.TestCase):
         # is looking at is pure waste, so a hidden Browse is marked stale and
         # remapped on the next visit instead.
         body = self.client.get("/").get_data(as_text=True)
-        self.assertIn("if (treeMoved && loaded.browse) vaultSync.treeStale = true;", body)
+        self.assertIn("if ((treeMoved || notesMoved) && loaded.browse) vaultSync.treeStale = true;", body)
         self.assertIn("if (vaultSync.treeStale && browseIsVisible()", body)
         self.assertIn("else if (vaultSync.treeStale) { vaultSync.treeStale = false; vaultLoadMap(true); }", body)
 
@@ -445,7 +460,28 @@ class BrowseMoveTests(unittest.TestCase):
         for payload in [[], {}, {"path": 4, "folder": "to"}, {"path": "from/note.md", "folder": None}]:
             self.assertEqual(self.client.post("/api/browse/move", json=payload).status_code, 400)
         self.assertEqual(self.move(folder="missing").status_code, 404)
-        self.assertEqual(self.move(path="from").status_code, 404)
+        self.assertEqual(self.move(path="from/missing.md").status_code, 404)
+
+    def test_folder_move_keeps_contents(self):
+        (self.root / "from" / "sub").mkdir()
+        (self.root / "from" / "sub" / "deep.md").write_bytes(b"deep")
+        response = self.move(path="from/sub", folder="to")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["path"], "to/sub")
+        self.assertFalse((self.root / "from/sub").exists())
+        self.assertEqual((self.root / "to/sub/deep.md").read_bytes(), b"deep")
+        self.assertIn("folder:to/sub", [n["id"] for n in dashboard_app._vault_map()["nodes"]])
+
+    def test_folder_move_refuses_self_nesting_and_collisions(self):
+        (self.root / "from" / "inner").mkdir()
+        self.assertEqual(self.move(path="from", folder="from").status_code, 400)
+        self.assertEqual(self.move(path="from", folder="from/inner").status_code, 400)
+        self.assertEqual(self.move(path="from/inner", folder="from").status_code, 409)
+        (self.root / "to" / "inner").mkdir()
+        (self.root / "to" / "inner" / "keep.md").write_bytes(b"keep")
+        self.assertEqual(self.move(path="from/inner", folder="to").status_code, 409)
+        self.assertTrue((self.root / "from/inner").is_dir())
+        self.assertEqual((self.root / "to/inner/keep.md").read_bytes(), b"keep")
 
     def test_failure_does_not_remove_source(self):
         with mock.patch.object(dashboard_app.os, "link", side_effect=PermissionError):
@@ -592,6 +628,29 @@ class VaultMapTests(unittest.TestCase):
         self.assertIn(("file:Projects/App/context.md", "file:Projects/App/diagram.png", "link"), edges)
         self.assertIn(("file:Projects/App/context.md", "file:Notes/unique.md", "link"), edges)
 
+    def test_dependency_trees_are_not_mapped(self):
+        # A venv / node_modules in a project folder is 10k+ files; mapping them
+        # made /api/vault-map too big to load.
+        root = Path(self._tmp.name)
+        for dep in ("venv/Lib/site-packages/pkg", "web/node_modules/lib"):
+            (root / "Projects" / "App" / dep).mkdir(parents=True)
+            (root / "Projects" / "App" / dep / "mod.py").write_text("x = 1", encoding="utf-8")
+        paths = {n["path"] for n in self.client.get("/api/vault-map").get_json()["nodes"]}
+        self.assertIn("Projects/App/web", paths)
+        self.assertFalse(any("venv" in p or "node_modules" in p for p in paths))
+
+    def test_default_ignore_patterns_hide_build_output_only(self):
+        root = Path(self._tmp.name) / "Projects" / "App"
+        for rel in ("build/out.js", "run_20260101T000000Z/log.txt", "main.o", "run_tests.py"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("x", encoding="utf-8")
+        with mock.patch.object(dashboard_app.config, "get",
+                               side_effect=lambda k, d=None: dashboard_app.config.DEFAULTS.get(k, d)):
+            paths = {n["path"] for n in dashboard_app._vault_map()["nodes"]}
+        self.assertIn("Projects/App/run_tests.py", paths)          # run_* is folders-only
+        for gone in ("Projects/App/build", "Projects/App/run_20260101T000000Z", "Projects/App/main.o"):
+            self.assertNotIn(gone, paths)
+
     def test_ambiguous_bare_wikilink_is_omitted(self):
         root = Path(self._tmp.name)
         (root / "Projects" / "duplicate.md").write_text("# One", encoding="utf-8")
@@ -632,6 +691,14 @@ class VaultMapTests(unittest.TestCase):
                 self.client.post("/api/vault-open", json={"path": ".hidden/secret.txt"}).status_code, 404)
             self.assertEqual(
                 self.client.post("/api/vault-open", json={"path": "Notes/missing.md"}).status_code, 404)
+            self.assertEqual(len(launched), 1)
+            revealed = []
+            with mock.patch.object(dashboard_app, "_reveal_in_file_manager", revealed.append):
+                shown = self.client.post("/api/vault-open", json={"path": "Projects/App", "reveal": True})
+                self.assertEqual(shown.status_code, 200)
+                self.assertEqual(revealed, [Path(self._tmp.name).resolve() / "Projects" / "App"])
+                self.assertEqual(
+                    self.client.post("/api/vault-open", json={"path": ".hidden/secret.txt", "reveal": True}).status_code, 404)
             self.assertEqual(len(launched), 1)
         finally:
             dashboard_app._launch_default_app = original
@@ -733,6 +800,129 @@ class VaultRevisionTests(unittest.TestCase):
         before = self._revision()
         self.note.read_text(encoding="utf-8")
         self.assertEqual(self._revision(), before)
+
+
+class VaultBrowseOnDemandTests(unittest.TestCase):
+    """Browse's ignore rules, structure-only fingerprint, cached inventory and
+    the slice/search/links/folders routes it loads on demand."""
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        for patch in (mock.patch.object(dashboard_app, "VAULT_ROOT", self.root),
+                      mock.patch.object(dashboard_app.config, "CONFIG_PATH", self.root / ".cfg.json")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        dashboard_app._vault_changed()
+        self.addCleanup(dashboard_app._vault_changed)
+        self.client = dashboard_app.app.test_client()
+        (self.root / "Projects" / "App" / "src").mkdir(parents=True)
+        (self.root / "Notes").mkdir()
+        (self.root / "Home.md").write_text("[[Projects/App/context]]\n", encoding="utf-8")
+        (self.root / "Projects" / "App" / "context.md").write_text("[[unique]]\n", encoding="utf-8")
+        (self.root / "Projects" / "App" / "src" / "main.ts").write_text("x", encoding="utf-8")
+        (self.root / "Notes" / "unique.md").write_text("# Unique", encoding="utf-8")
+
+    def paths(self):
+        return {n["path"] for n in dashboard_app._vault_map()["nodes"]}
+
+    def revision(self):
+        dashboard_app._vault_changed()
+        return dashboard_app._vault_revision()
+
+    def test_settings_patterns_name_and_path(self):
+        dashboard_app.config.update({"vault_ignore": "src/\nNotes/unique.md"})
+        paths = self.paths()
+        self.assertNotIn("Projects/App/src", paths)
+        self.assertNotIn("Notes/unique.md", paths)
+        self.assertIn("Projects/App/context.md", paths)
+        self.assertFalse(dashboard_app._browser_rel_allowed(Path("Projects/App/src/main.ts")))
+        self.assertEqual(self.client.get("/api/vault-preview?path=Notes/unique.md").status_code, 404)
+
+    def test_nested_gitignore_applies_but_the_root_one_does_not(self):
+        (self.root / ".gitignore").write_text("Projects/\n", encoding="utf-8")
+        (self.root / "Projects" / "App" / ".gitignore").write_text("src/\n*.log\n", encoding="utf-8")
+        (self.root / "Projects" / "App" / "debug.log").write_text("x", encoding="utf-8")
+        paths = self.paths()
+        self.assertIn("Projects/App/context.md", paths)
+        self.assertNotIn("Projects/App/src", paths)
+        self.assertNotIn("Projects/App/debug.log", paths)
+        dashboard_app.config.update({"vault_gitignore": False})
+        self.assertIn("Projects/App/src/main.ts", self.paths())
+
+    def test_settings_validate_ignore_patterns(self):
+        with self.assertRaises(ValueError):
+            dashboard_app.config.update({"vault_ignore": "../outside"})
+        with self.assertRaises(ValueError):
+            dashboard_app.config.update({"vault_ignore": "\n".join(["x"] * 500)})
+
+    def test_tree_revision_tracks_structure_not_content(self):
+        before = self.revision()
+        (self.root / "Projects" / "App" / "src" / "main.ts").write_text("edited, longer", encoding="utf-8")
+        self.assertEqual(self.revision()["tree"], before["tree"])
+        (self.root / "Projects" / "App" / "src" / "new.ts").write_text("x", encoding="utf-8")
+        added = self.revision()
+        self.assertNotEqual(added["tree"], before["tree"])
+        (self.root / "Projects" / "App" / "build").mkdir()
+        (self.root / "Projects" / "App" / "build" / "out.js").write_text("x", encoding="utf-8")
+        self.assertEqual(self.revision()["tree"], added["tree"])   # build/ is ignored by default
+
+    def test_unchanged_notes_are_not_reread_for_links(self):
+        dashboard_app._vault_map()
+        real = Path.read_text
+        reads = []
+        def counting(path, *a, **k):
+            reads.append(path.name)
+            return real(path, *a, **k)
+        with mock.patch.object(Path, "read_text", counting):
+            dashboard_app._vault_map()
+            self.assertEqual([r for r in reads if r.endswith(".md")], [])
+            (self.root / "Notes" / "unique.md").write_text("# Unique, edited", encoding="utf-8")
+            dashboard_app._vault_map()
+        self.assertEqual([r for r in reads if r.endswith(".md")], ["unique.md"])
+
+    def test_slice_returns_top_level_open_folders_and_kept_nodes(self):
+        top = self.client.post("/api/vault-map/slice", json={"open": []}).get_json()
+        ids = {n["id"] for n in top["nodes"]}
+        self.assertEqual(ids, {"file:Home.md", "folder:Projects", "folder:Notes"})
+        self.assertEqual(top["total"], len(dashboard_app._vault_map()["nodes"]))
+        opened = self.client.post("/api/vault-map/slice", json={
+            "open": ["folder:Projects", "folder:Projects/App", "folder:Gone"],
+            "keep": ["file:Notes/unique.md"]}).get_json()
+        ids = {n["id"] for n in opened["nodes"]}
+        self.assertIn("file:Projects/App/context.md", ids)
+        self.assertIn("folder:Projects/App/src", ids)
+        self.assertNotIn("file:Projects/App/src/main.ts", ids)   # src isn't open
+        self.assertIn("file:Notes/unique.md", ids)
+        self.assertEqual(opened["missing"], ["folder:Gone"])
+        self.assertEqual(opened["loaded"], ["folder:Projects", "folder:Projects/App"])
+        src = next(n for n in opened["nodes"] if n["id"] == "folder:Projects/App/src")
+        self.assertEqual(src["children"], 1)    # caret without loading its children
+        for bad in ({"open": "x"}, {"open": [1]}, [], {"open": ["x"] * 3000}):
+            self.assertEqual(self.client.post("/api/vault-map/slice", json=bad).status_code, 400)
+
+    def test_slice_sees_server_writes_immediately(self):
+        self.client.post("/api/vault-map/slice", json={"open": ["folder:Notes"]})
+        self.client.post("/api/browse/move", json={"path": "Notes/unique.md", "folder": "Projects"})
+        ids = {n["id"] for n in self.client.post(
+            "/api/vault-map/slice", json={"open": ["folder:Notes", "folder:Projects"]}).get_json()["nodes"]}
+        self.assertIn("file:Projects/unique.md", ids)
+        self.assertNotIn("file:Notes/unique.md", ids)
+
+    def test_search_links_and_folders(self):
+        found = self.client.get("/api/vault-search?q=MAIN").get_json()
+        self.assertEqual(found["matches"], ["file:Projects/App/src/main.ts"])
+        self.assertEqual({n["id"] for n in found["nodes"]}, {
+            "file:Projects/App/src/main.ts", "folder:Projects/App/src", "folder:Projects/App",
+            "folder:Projects", "file:Home.md"})
+        self.assertEqual(self.client.get("/api/vault-search?q=").get_json()["total"], 0)
+        links = self.client.get("/api/vault-links").get_json()["links"]
+        self.assertIn(["file:Home.md", "file:Projects/App/context.md"], links)
+        self.assertIn(["file:Projects/App/context.md", "file:Notes/unique.md"], links)
+        folders = self.client.get("/api/vault-folders").get_json()["folders"]
+        self.assertEqual(folders, ["Notes", "Projects", "Projects/App", "Projects/App/src"])
 
 
 class VaultActivityTests(unittest.TestCase):
@@ -1542,14 +1732,33 @@ class ClaudeCommandSafetyTests(unittest.TestCase):
         for forbidden in ("Bash", "Agent", "WebFetch", "WebSearch"):
             self.assertNotIn(forbidden, cmd)
 
-    def test_edit_chat_exposes_only_file_tools(self):
+    def test_edit_chat_exposes_file_tools_and_shell(self):
         seen = self._chat_command(allow_write=True)
         cmd = seen["cmd"]
+        shells = ["Bash", "PowerShell"] if os.name == "nt" else ["Bash"]
         self.assertEqual(
-            cmd[cmd.index("--tools") + 1], "Read,Edit,Write,Glob,Grep")
+            cmd[cmd.index("--tools") + 1].split(","),
+            ["Read", "Edit", "Write", "Glob", "Grep"] + shells)
         self.assertEqual(
-            cmd[cmd.index("--allowedTools") + 1], "Read(./**),Edit(./**)")
-        self.assertNotIn("Bash", cmd)
+            cmd[cmd.index("--allowedTools") + 1].split(","),
+            ["Read(./**)", "Edit(./**)"] + shells)
+        for forbidden in ("Agent", "WebFetch", "WebSearch"):
+            self.assertNotIn(forbidden, cmd[cmd.index("--tools") + 1])
+
+    def test_edit_chat_stream_exposes_shell(self):
+        seen = {}
+        with mock.patch.object(router, "claude_code_stream",
+                               lambda prompt, **kw: (seen.update(kw), iter([]))[1]):
+            list(router.claude_code_chat_stream(
+                [{"role": "user", "content": "run the tests"}], allow_write=True))
+        self.assertIn("Bash", seen["builtin_tools"])
+        self.assertIn("Bash", seen["allowed_tools"])
+        seen.clear()
+        with mock.patch.object(router, "claude_code_stream",
+                               lambda prompt, **kw: (seen.update(kw), iter([]))[1]):
+            list(router.claude_code_chat_stream(
+                [{"role": "user", "content": "hi"}]))
+        self.assertNotIn("Bash", seen["builtin_tools"])
 
     def test_attachment_is_staged_and_removed(self):
         seen = self._chat_command(attachment=True)
@@ -1988,6 +2197,141 @@ class MailJevTests(unittest.TestCase):
                 self.assertFalse(mail_refresh.start())  # finished, not due again yet
             run.assert_called_once()
 
+    # ── Formatted reader + your verdicts ─────────────────────────────────────
+
+    def test_sanitize_html_drops_active_content_keeps_layout(self):
+        raw = ('<style>p{color:red}</style><p onclick="x()" style="color:blue">Hi</p>'
+               '<script>alert(1)</script><iframe src="https://e.vil"></iframe>'
+               '<meta http-equiv="refresh" content="0;url=https://e.vil"><base href="https://e.vil/">'
+               '<a href="javascript:alert(1)">x</a><img src="https://cdn.x.com/a.png">')
+        out = mailbox.sanitize_html(raw)
+        for bad in ("<script", "onclick", "<iframe", "http-equiv", "<base", "javascript:"):
+            self.assertNotIn(bad, out)
+        for kept in ("<style>p{color:red}</style>", 'style="color:blue"',
+                     '<img src="https://cdn.x.com/a.png">'):
+            self.assertIn(kept, out)
+
+    def test_gmail_rich_read_inlines_cid_images_only_when_asked(self):
+        import base64 as b64
+        enc = lambda s: b64.urlsafe_b64encode(s if isinstance(s, bytes) else s.encode()).decode()
+        payload = {"mimeType": "multipart/related", "headers": [{"name": "Subject", "value": "S"}],
+                   "parts": [
+                       {"mimeType": "text/plain", "body": {"data": enc("plain")}},
+                       {"mimeType": "text/html",
+                        "headers": [{"name": "Content-Type", "value": 'text/html; charset="utf-8"'}],
+                        "body": {"data": enc('<p>Hi</p><img src="cid:logo@x">')}},
+                       {"mimeType": "image/png", "headers": [{"name": "Content-ID", "value": "<logo@x>"}],
+                        "body": {"attachmentId": "att1", "size": 3}}]}
+        calls = []
+
+        def api(method, url, token, body=None):
+            calls.append(url)
+            if "/attachments/att1" in url:
+                return {"data": enc(b"PNG")}
+            return {"id": "m1", "payload": payload, "labelIds": []}
+
+        acct = {"id": "gmail-x", "provider": "gmail"}
+        with mock.patch.object(mailbox, "_api", side_effect=api):
+            plain = mailbox._gmail_read(acct, "t", "m1")
+            self.assertNotIn("html", plain)
+            self.assertEqual(len(calls), 1)            # no attachment fetch on a plain read
+            rich = mailbox._gmail_read(acct, "t", "m1", rich=True)
+        self.assertEqual(rich["body"], "plain")
+        self.assertIn('src="data:image/png;base64,UE5H"', rich["html"])
+        self.assertNotIn("cid:", rich["html"])
+
+    def _panel(self, msgs):
+        accounts = [{"id": "gmail-x", "provider": "gmail", "address": "x@gmail.com"}]
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(mailbox, "fetch_inbox", return_value={"messages": msgs}):
+            return {m["subject"]: m for m in mailbox.important_messages()["messages"]}
+
+    def _fresh_msgs(self, pairs):
+        from datetime import datetime, timedelta, timezone
+        fresh = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime(
+            "%a, %d %b %Y %H:%M:%S +0000")
+        return [{"id": i, "subject": s, "snippet": "", "from": "A <a@co.com>",
+                 "date": fresh, "unread": False} for i, s in pairs]
+
+    def test_verdicts_override_the_panel_and_snapshot_unstored_mail(self):
+        tid = self._store(["v1"])
+        self.ds.save_label(tid["v1"], "jev", self.jev.RUBRIC_VERSION, "jev-1.14.0",
+                           self._p(career=0.95), 1, "fp")
+        accounts = [{"id": "gmail-x", "provider": "gmail", "address": "x@gmail.com"}]
+        with mock.patch.object(mailbox, "list_accounts", return_value=accounts), \
+             mock.patch.object(mailbox, "read_messages",
+                               side_effect=lambda aid, ids, workers=4: [self._gmail_msg(i) for i in ids]) as rd:
+            self.ds.set_feedback("gmail-x", "v1", False, "overview")   # stored: no read
+            rd.assert_not_called()
+            self.ds.set_feedback("gmail-x", "v2", True, "inbox")       # unstored: snapshot it
+            rd.assert_called_once()
+        msgs = self._fresh_msgs([("v1", "Career mail"), ("v2", "Plain note")])
+        got = self._panel(msgs)
+        self.assertNotIn("Career mail", got)                   # hidden despite Jev's career
+        self.assertEqual(got["Plain note"]["why"], ["you: important"])
+        self.assertEqual((got["Plain note"]["id"], got["Plain note"]["marked"]), ("v2", True))
+        self.assertEqual(self.ds.feedback_for("gmail-x", ["v1", "v2", "zz"]),
+                         {"v1": False, "v2": True})
+        self.ds.set_feedback("gmail-x", "v1", None)            # clearing restores Jev's call
+        self.assertEqual(self._panel(msgs)["Career mail"]["why"], ["jev: career"])
+
+    def test_learned_output_promotes_and_hides_past_thresholds(self):
+        tid = self._store(["l1", "l2", "l3"])
+        tag = f"local:enc:{self.jev.RUBRIC_VERSION}"
+        rows = [(tid["l1"], {**self._p(), "important": 0.9}, "fp"),          # promoted
+                (tid["l2"], {**self._p(career=0.9), "important": 0.1}, "fp"),  # hidden
+                (tid["l3"], {**self._p(career=0.9), "important": 0.5}, "fp")]  # no opinion
+        self.ds.save_labels(rows, "local", tag, "enc")
+        got = self._panel(self._fresh_msgs([("l1", "One"), ("l2", "Two"), ("l3", "Three")]))
+        self.assertEqual(got["One"]["why"], ["learned: important"])
+        self.assertNotIn("Two", got)
+        self.assertEqual(got["Three"]["why"], ["local: career"])
+
+    def test_feedback_route_validates_and_skips_retrain_in_tests(self):
+        import mail_refresh
+        dashboard_app.app.config["TESTING"] = True
+        client = dashboard_app.app.test_client()
+        self.assertEqual(client.post("/api/mail/feedback", json={"account_id": "a"}).status_code, 400)
+        self.assertEqual(client.post("/api/mail/feedback", json={
+            "account_id": "a", "id": "m", "important": "yes"}).status_code, 400)
+        with mock.patch.object(self.ds, "set_feedback") as sf, \
+             mock.patch.object(mail_refresh, "schedule_retrain") as sched:
+            body = client.post("/api/mail/feedback", json={
+                "account_id": "gmail-x", "id": "m1", "important": False,
+                "surface": "overview"}).get_json()
+        sf.assert_called_once_with("gmail-x", "m1", False, "overview")
+        sched.assert_not_called()
+        self.assertEqual(body, {"ok": True, "important": False, "retrain": False})
+
+    def test_inbox_route_adds_marks_and_email_route_passes_rich(self):
+        dashboard_app.app.config["TESTING"] = True
+        client = dashboard_app.app.test_client()
+        listing = {"account": {}, "query": "", "messages": [{"id": "a"}, {"id": "b"}]}
+        with mock.patch.object(mailbox, "fetch_inbox", return_value=listing), \
+             mock.patch.object(self.ds, "feedback_for", return_value={"b": True}):
+            got = client.get("/api/inbox/gmail-x").get_json()["messages"]
+        self.assertEqual([m["marked"] for m in got], [None, True])
+        with mock.patch.object(mailbox, "read_message", return_value={"id": "a"}) as rm, \
+             mock.patch.object(self.ds, "feedback_for", return_value={}):
+            client.get("/api/email/gmail-x/a?rich=1")
+            client.get("/api/email/gmail-x/a")
+        self.assertEqual([c.kwargs["rich"] for c in rm.call_args_list], [True, False])
+
+    def test_retrain_is_debounced_and_off_without_a_model(self):
+        import mail_refresh
+        with mock.patch.object(mail_refresh, "available", return_value=False):
+            self.assertFalse(mail_refresh.schedule_retrain())
+        with mock.patch.object(mail_refresh, "available", return_value=True), \
+             mock.patch.object(mail_refresh, "_classifier", return_value=True) as run:
+            self.assertTrue(mail_refresh.schedule_retrain(delay=0.2))
+            self.assertTrue(mail_refresh.schedule_retrain(delay=0.2))   # restarts the timer
+            deadline = time.monotonic() + 5
+            while run.call_count < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            time.sleep(0.3)
+        self.assertEqual([c.args for c in run.call_args_list], [("train",), ("predict",)])
+        self.assertEqual(mail_refresh.retrain_state["status"], "idle")
+
     def test_route_does_not_refresh_in_tests(self):
         import mail_refresh
         dashboard_app.app.config["TESTING"] = True
@@ -2113,8 +2457,13 @@ class SettingsTests(unittest.TestCase):
         self._orig_path = config.CONFIG_PATH
         self._tmp = tempfile.TemporaryDirectory()
         config.CONFIG_PATH = Path(self._tmp.name) / ".config.json"
+        # The model catalog probes the Claude CLI; never spend real calls in tests.
+        self._probe = mock.patch.object(router, "_claude_probe",
+                                        return_value={"ok": True, "reason": ""})
+        self._probe.start()
 
     def tearDown(self):
+        self._probe.stop()
         self._config.CONFIG_PATH = self._orig_path
         self._tmp.cleanup()
 
@@ -2135,6 +2484,16 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(d["accent"], "#a06a24")
         self.assertEqual(d["default_tier"], "claude")
         self.assertFalse(d["landing_enabled"])
+
+    def test_design_round_trips_and_is_validated(self):
+        d = self.client.get("/api/settings").get_json()["settings"]
+        self.assertEqual(d["design"], "classic")
+        r = self.client.post("/api/settings", json={"design": "terminal"})
+        self.assertEqual(r.status_code, 200)
+        d = self.client.get("/api/settings").get_json()["settings"]
+        self.assertEqual(d["design"], "terminal")
+        self.assertEqual(
+            self.client.post("/api/settings", json={"design": "neon"}).status_code, 400)
 
     def test_unknown_key_rejected(self):
         r = self.client.post("/api/settings", json={"evil": 1})
@@ -2179,11 +2538,46 @@ class SettingsTests(unittest.TestCase):
         self.assertIn("auth_state", d["google"])
 
     def test_agent_model_catalog_includes_current_chatgpt_family(self):
-        models = self.client.get("/api/agent/models").get_json()["tiers"]["chatgpt"]["models"]
+        with mock.patch.object(router, "claude_cli_models", return_value={
+                "state": "checking", "models": [], "default_ok": None,
+                "rejected": {}, "checked_at": None}):
+            models = self.client.get("/api/agent/models").get_json()["tiers"]["chatgpt"]["models"]
         self.assertEqual(
             models[-3:],
             ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
         )
+
+    def test_agent_model_catalog_offers_anthropic_models(self):
+        with mock.patch.object(router, "claude_cli_models", return_value={
+                "state": "checking", "models": [], "default_ok": None,
+                "rejected": {}, "checked_at": None}):
+            tiers = self.client.get("/api/agent/models").get_json()["tiers"]
+        smart = tiers["smart"]["models"]
+        self.assertEqual(smart[0], tiers["smart"]["model"])   # Settings model first
+        self.assertIn("claude-opus-5-5", smart)
+        self.assertEqual(len(smart), len(set(smart)))
+        # Before the first probe finishes, every candidate is offered.
+        self.assertIn("opus", tiers["claude"]["models"])
+
+    def test_claude_models_keep_only_probed_valid_ones(self):
+        def probe(exe, model):
+            return {"ok": model in ("opus", "sonnet"), "reason": "" if model in ("opus", "sonnet")
+                    else "You're out of usage credits."}
+        saved = dict(router._CLAUDE_MODELS)
+        try:
+            with mock.patch.object(router, "_claude_cli_path", return_value="claude-test"), \
+                 mock.patch.object(router, "_claude_probe", side_effect=probe):
+                out = router.claude_cli_models(refresh=True, wait=True)
+                tiers = self.client.get("/api/agent/models").get_json()["tiers"]
+        finally:
+            router._CLAUDE_MODELS.clear()
+            router._CLAUDE_MODELS.update(saved)
+        self.assertEqual(out["state"], "checked")
+        self.assertEqual(out["models"], ["opus", "sonnet"])
+        self.assertIs(out["default_ok"], False)
+        self.assertIn("plan default", out["rejected"])
+        self.assertEqual(tiers["claude"]["models"], ["opus", "sonnet"])
+        self.assertIs(tiers["claude"]["default_ok"], False)
 
     def test_openai_key_from_store_flips_availability(self):
         import os
@@ -2379,7 +2773,7 @@ class UiConfigTests(unittest.TestCase):
             encoding="utf-8")
         self.assertIn("function vaultClickNode(node, reveal = false)", html)
         self.assertIn("if (isDouble) vaultOpenExternally(node);", html)
-        self.assertIn("if (!node || node.kind === 'folder' || !node.path) return;", html)
+        self.assertIn("if (!node || !node.path || (node.kind === 'folder' && !reveal)) return;", html)
         self.assertIn("fetch('/api/vault-open', {", html)
         self.assertIn("vaultClickNode(d, true)", html)          # graph node
         self.assertIn("vaultClickNode(node, true)", html)       # tree row
@@ -2398,8 +2792,9 @@ class UiConfigTests(unittest.TestCase):
         self.assertIn(
             "const start = (dated === null || dated > end) ? end "
             ": Math.max(dated, end - CAL_MAX_LEAD_DAYS);", html)
-        # repeat(0, ...) is invalid CSS and would drop the whole track list.
-        self.assertIn("const tracks = rows ? `auto repeat(${rows}, auto)` : 'auto';", html)
+        # repeat(0, ...) is invalid CSS and would drop the whole track list; the
+        # trailing 6px track pads the last lane off the day cells' bottom edge.
+        self.assertIn("const tracks = rows ? `auto repeat(${rows}, auto) 6px` : 'auto';", html)
 
     def test_tasks_expose_both_dates_for_the_calendar(self):
         # The calendar has no endpoint of its own — it reads /api/tasks, and now
@@ -3544,7 +3939,7 @@ class BackendRegressionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(body["tier"], "openai")
 
-    def test_chat_model_override_is_scoped_to_supported_tiers(self):
+    def test_chat_model_override_reaches_every_tier(self):
         seen = []
         original_chat = router.chat
 
@@ -3561,14 +3956,20 @@ class BackendRegressionTests(unittest.TestCase):
             })
             smart = self.client.post("/api/chat", json={
                 "messages": [{"role": "user", "content": "hi"}],
-                "tier": "smart", "model": "must-not-cross-backends",
+                "tier": "smart", "model": "claude-opus-5-5",
+            })
+            smart_default = self.client.post("/api/chat", json={
+                "messages": [{"role": "user", "content": "hi"}],
+                "tier": "smart", "model": "  ",
             })
         finally:
             router.chat = original_chat
 
         self.assertEqual(chatgpt.status_code, 200)
         self.assertEqual(smart.status_code, 200)
-        self.assertEqual(seen, [("chatgpt", "gpt-account-model"), ("smart", None)])
+        self.assertEqual(smart_default.status_code, 200)
+        self.assertEqual(seen, [("chatgpt", "gpt-account-model"),
+                                ("smart", "claude-opus-5-5"), ("smart", None)])
 
     def test_cli_model_overrides_reach_claude_workers(self):
         original_thread = dashboard_app.threading.Thread
@@ -3636,6 +4037,45 @@ class BackendRegressionTests(unittest.TestCase):
         self.assertEqual(launched[0]["target"], dashboard_app._chat_stream_worker)
         self.assertEqual(launched[0]["args"][3], "gpt-5.6-terra")
         self.assertEqual(launched[0]["args"][6], "chatgpt")
+
+    def test_chat_panel_turns_get_markdown_and_math_rules_unless_voice(self):
+        original_thread = dashboard_app.threading.Thread
+        launched = []
+
+        class FakeThread:
+            def __init__(self, **kwargs):
+                launched.append(kwargs)
+
+            def start(self):
+                pass
+
+        dashboard_app.threading.Thread = FakeThread
+        run_ids = []
+        try:
+            for body in ({}, {"system": "spoken aloud — no markdown"}):
+                response = self.client.post("/api/chat/stream", json={
+                    "messages": [{"role": "user", "content": "hi"}], "tier": "claude", **body})
+                run_ids.append(response.get_json().get("run_id"))
+        finally:
+            dashboard_app.threading.Thread = original_thread
+            with dashboard_app._CHAT_STREAMS_LOCK:
+                for run_id in run_ids:
+                    dashboard_app._CHAT_STREAMS.pop(run_id, None)
+
+        plain, voice = launched[0]["args"][2], launched[1]["args"][2]
+        self.assertIs(plain, dashboard_app.CHAT_FORMAT)
+        self.assertIn("Math notation", plain)
+        self.assertIn("Markdown", plain)
+        self.assertNotIn("JSON", plain)             # chat replies are prose, not JSON
+        self.assertEqual(voice, "spoken aloud — no markdown")
+
+        seen = []
+        with mock.patch.object(dashboard_app.router, "chat",
+                               side_effect=lambda *a, **k: seen.append(k.get("system")) or
+                               {"reply": "ok", "model": "m", "tier": "smart"}):
+            self.client.post("/api/chat", json={
+                "messages": [{"role": "user", "content": "hi"}], "tier": "smart"})
+        self.assertEqual(seen, [dashboard_app.CHAT_FORMAT])
 
     def test_chatgpt_agent_model_override_reaches_worker(self):
         original_thread = dashboard_app.threading.Thread
@@ -4379,6 +4819,38 @@ class QuestStoreTests(unittest.TestCase):
         self.assertIsNone(out["quest"]["session"])
         self.assertTrue(self._q.load_quest(q["id"])["session"] is None)
 
+    def test_a_session_left_open_closes_at_its_last_activity(self):
+        q = self._ready()
+        t0 = 1_800_000_000.0
+        with mock.patch.object(self._q.time, "time", return_value=t0):
+            self._q.act(q["id"], "lesson", text="first lesson here")
+        with mock.patch.object(self._q.time, "time", return_value=t0 + 1200):
+            self._q.act(q["id"], "lesson", text="second lesson here")
+        with mock.patch.object(self._q.time, "time", return_value=t0 + 86400):  # next day, never ended
+            self._q.act(q["id"], "lesson", text="next day lesson")
+        with mock.patch.object(self._q.time, "time", return_value=t0 + 86400 + 3 * 3600):
+            self.assertIsNone(self._q.load_view(q["id"])["session"])            # page shows Start session
+        stored = self._q.load_quest(q["id"])
+        old = stored["sessions"][-1]
+        self.assertEqual((old["start"], old["end"], old["xp"]), (t0, t0 + 1200, 10))
+        self.assertEqual((stored["session"]["start"], stored["session"]["xp"]), (t0 + 86400, 5))
+        with mock.patch.object(self._q.time, "time", return_value=t0 + 86400 + 4 * 3600):
+            out = self._q.act(q["id"], "session_end")                       # ended hours late
+        self.assertEqual(out["closeout"]["end"], t0 + 86400)
+
+    def test_a_session_saved_before_stamps_closes_at_its_last_logged_activity(self):
+        q = self._ready()
+        t0 = 1_800_000_000.0
+        with mock.patch.object(self._q.time, "time", return_value=t0 + 600):
+            self._q.act(q["id"], "lesson", text="logged lesson")
+        stored = self._q.load_quest(q["id"])
+        stored["session"] = {"start": t0, "xp": 5, "done": []}               # the old shape
+        self._q._write(stored)
+        with mock.patch.object(self._q.time, "time", return_value=t0 + 86400):
+            self._q.act(q["id"], "lesson", text="next day lesson")
+        old = self._q.load_quest(q["id"])["sessions"][-1]
+        self.assertEqual((old["start"], old["end"]), (t0, t0 + 600))
+
     # ── Learn stages: prediction, closed-notes recall, spaced review ──
 
     LEARN_PLAN = {
@@ -4519,6 +4991,32 @@ class QuestStoreTests(unittest.TestCase):
         self.assertEqual(cards[-1]["step"], 2)                                  # likely success last
         self.assertTrue(all("answer" not in c for c in cards))
 
+    def test_a_review_backlog_is_cut_to_the_most_overdue_cards(self):
+        a, b = self._learn(), self._learn()
+        for q in (a, b):
+            for k in q["stages"][0]["recall"][:2]:
+                self._q.act(q["id"], "recall_attempt", stage=0, recall=k["id"], text="try")
+                self._q.act(q["id"], "recall_grade", stage=0, recall=k["id"], grade="missed")
+        import datetime as dt
+        today = dt.date.today() + dt.timedelta(days=30)
+        stored = self._q.load_quest(b["id"])
+        for i, r in enumerate(stored["reviews"]):
+            r["due"] = (today - dt.timedelta(days=40 + i)).isoformat()     # b's cards are the oldest
+        self._q._write(stored)
+        with mock.patch.object(self._q, "_today", return_value=today):
+            run = self._q.due_reviews(2)
+            self.assertEqual(len(self._q.due_reviews()), 4)
+            self.assertEqual({c["qid"] for c in run}, {b["id"]})
+            r = self.client.get("/api/quests/reviews").get_json()
+        self.assertEqual(r["due"], 4)
+        self.assertEqual(len(r["cards"]), 4)                                    # under the run size
+        with mock.patch.object(dashboard_app.study, "REVIEW_RUN", 3):
+            out = dashboard_app.study.queue([], {"reviews_due": 50}, [])
+        item = out["items"][0]
+        self.assertEqual(item["title"], "3 review cards")
+        self.assertLess(item["minutes"], 10)                                    # the run's time, not the backlog's
+        self.assertIn("47 more due after this run", item["detail"])
+
     def test_review_runs_record_calibration(self):
         r = self.client.post("/api/quests/reviews", json={"predicted": 4, "total": 5, "correct": 2})
         self.assertEqual(r.status_code, 200)
@@ -4640,6 +5138,15 @@ class QuestStoreTests(unittest.TestCase):
         self.assertEqual(q["status"], "error")
         self.assertTrue(q["error"])
 
+    def test_forge_is_told_the_machine_so_install_steps_fit_it(self):
+        q = self._q.create_quest("Build a Verilog ALU")
+        with mock.patch.object(dashboard_app, "_MACHINE", ["Windows 11; WSL available; GPU: Test GPU"]), \
+             mock.patch.object(dashboard_app.router, "chat", return_value={"reply": json.dumps(self.PLAN)}) as chat:
+            dashboard_app._quest_forge_worker(q["id"], "smart", None)
+        prompt = chat.call_args_list[0].args[0][-1]["content"]
+        self.assertIn("The user's machine: Windows 11; WSL available; GPU: Test GPU", prompt)
+        self.assertIn("exact install command for the user's machine", dashboard_app.QUEST_FORGE_SYSTEM)
+
     def test_forge_repairs_a_prose_plan_into_json(self):
         # The claude tier once answered with a markdown quest list despite the
         # JSON-only system prompt; one conversion turn recovers it.
@@ -4700,6 +5207,64 @@ class QuestStoreTests(unittest.TestCase):
         dashboard_app._quest_chat_finalize(q["id"], 'ok\n```quest\n{"add_recall": [{"q": "Why O(1)?", "a": "No traversal."}, {"a": "no q"}]}\n```', [], "m")
         self.assertEqual(self._q.load_quest(q["id"])["chat"][-1]["proposal"]["add_recall"],
                          [{"q": "Why O(1)?", "a": "No traversal."}])
+
+    def test_guide_figures_are_stored_apart_from_the_reply(self):
+        q = self._ready()
+        code = "// title: Parabola\nconst P = plane();\nP.fn(x => x * x);"
+        reply = (f"Drag it.\n```viz\n{code}\n```\nThen this:\n```viz\nconst D = diagram();\n```\n"
+                 "```viz\n// title: third is over the cap\n```\n"
+                 '```quest\n{"next_action": "Sketch it"}\n```')
+        out = dashboard_app._quest_chat_finalize(q["id"], reply, [], "m")
+        self.assertNotIn("```", out)
+        msg = self._q.load_quest(q["id"])["chat"][-1]
+        self.assertEqual([f["title"] for f in msg["viz"]], ["Parabola", "Visualization"])
+        self.assertEqual(msg["viz"][0]["code"], code)
+        self.assertEqual(msg["proposal"]["next_action"], "Sketch it")
+        self.assertIn("Drag it.", msg["content"])
+        # A reply that is only a figure is stored as a figure, not as "went quiet".
+        dashboard_app._quest_chat_finalize(q["id"], f"```viz\n{code}\n```", [], "m")
+        msg = self._q.load_quest(q["id"])["chat"][-1]
+        self.assertEqual((msg["content"], len(msg["viz"])), ("", 1))
+        big = dashboard_app._quest_split_viz("```viz\n" + "x" * 50_000 + "\n```")[1][0]["code"]
+        self.assertEqual(len(big), dashboard_app.QUEST_VIZ_CHARS)
+
+    def test_guide_sees_its_recent_figure_code_again(self):
+        fig = lambda n: {"title": f"F{n}", "code": f"// title: F{n}\nplane(); // {n}"}
+        chat = []
+        for n in range(5):
+            chat += [{"role": "user", "content": f"draw {n}"},
+                     {"role": "assistant", "content": f"here {n}", "viz": [fig(n)]}]
+        hist = dashboard_app._quest_chat_history({"chat": chat}, "fix the last one")
+        text = "\n".join(m["content"] for m in hist)
+        for n in range(2, 5):                      # the last QUEST_VIZ_HISTORY figures, as code
+            self.assertIn(f"```viz\n// title: F{n}\nplane(); // {n}\n```", text)
+        for n in range(2):                         # older ones as a title only
+            self.assertIn(f"(drew a figure: F{n})", text)
+            self.assertNotIn(f"plane(); // {n}", text)
+        self.assertEqual(hist[-1], {"role": "user", "content": "fix the last one"})
+
+    def test_guide_prompt_and_page_carry_the_figure_contract(self):
+        system = dashboard_app.QUEST_GUIDE_SYSTEM
+        for name in ("```viz", "plane(", "diagram(", "slider(", "drag(", "draw(", "animate(", "readout("):
+            self.assertIn(name, system)
+        kit = (Path(dashboard_app.__file__).parent / "static" / "vizkit.js").read_text(encoding="utf-8")
+        for name in ("plane", "diagram", "slider", "toggle", "choice", "button", "drag", "draw",
+                     "animate", "note", "readout", "tex", "fmt"):
+            self.assertRegex(kit, rf"Object\.assign\(window, \{{[^}}]*\b{name}\b")
+        page = (Path(dashboard_app.__file__).parent / "templates" / "index.html").read_text(encoding="utf-8")
+        # The frame stays scripts-only (opaque origin, no forms/popups/top
+        # navigation) and its CSP allows no network.
+        self.assertIn('class="qx-viz-frame" sandbox="allow-scripts" ', page)
+        self.assertIn("connect-src 'none'", page)
+        self.assertIn("default-src 'none'", page)
+        client = dashboard_app.app.test_client()
+        r = client.get("/static/katex/fonts/KaTeX_Main-Regular.woff2")
+        self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), "*")
+        r.close()
+        r = client.get("/static/vizkit.js")
+        self.assertEqual(r.status_code, 200)
+        self.assertIsNone(r.headers.get("Access-Control-Allow-Origin"))
+        r.close()
 
     def test_chat_route_runs_in_research_mode_with_a_finalizer(self):
         q = self._ready()
@@ -4792,10 +5357,32 @@ class ArcStoreTests(unittest.TestCase):
         self._orig = quests.QUESTS_DIR
         self._tmp = tempfile.TemporaryDirectory()
         quests.QUESTS_DIR = Path(self._tmp.name) / ".quests"
+        # These tests address options by position; the shuffle has its own test.
+        self._shuffle = mock.patch.object(arcs, "_shuffle_options", side_effect=lambda o, a: (o, a))
+        self._shuffle.start()
 
     def tearDown(self):
+        self._shuffle.stop()
         self._q.QUESTS_DIR = self._orig
         self._tmp.cleanup()
+
+    def test_probe_options_are_shuffled_with_the_answer_remapped(self):
+        self._shuffle.stop()
+        try:
+            seen = set()
+            for _ in range(40):
+                opts, ans = self._a._shuffle_options(["right", "w1", "w2", "w3"], 0)
+                self.assertEqual(opts[ans], "right")
+                self.assertEqual(sorted(opts), ["right", "w1", "w2", "w3"])
+                seen.add(ans)
+            self.assertGreater(len(seen), 1)
+            fixed = ["A only", "B only", "Both A and B", "None of the above"]
+            self.assertEqual(self._a._shuffle_options(fixed, 2), (fixed, 2))
+            # Variables named a and b are not option letters: still shuffled.
+            math = ["a and b are equal", "a > b", "b > a", "it depends on c"]
+            self.assertGreater(len({self._a._shuffle_options(math, 0)[1] for _ in range(40)}), 1)
+        finally:
+            self._shuffle.start()
 
     def _probed(self):
         a = self._a.create_arc("Understand the transformer architecture", pace=3)
@@ -5221,6 +5808,56 @@ class ArcStoreTests(unittest.TestCase):
         self.assertIsNone(a["job"])
         self.assertEqual(a["practice_runs"][-1]["problems"][0]["sources"][0]["url"], "https://ocw.mit.edu/ps3")
 
+    def test_problem_set_covers_open_concepts_at_its_complexity(self):
+        a = self._big()
+        aid = a["id"]
+        # Nothing done yet: scheduled practice refuses, a problem set doesn't.
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.start_practice(aid, ahead=True)
+        _, picked, pset = self._a.start_problem_set(aid, "warmup", "make")
+        self.assertEqual(pset, {"complexity": "warmup", "source": "make"})
+        self.assertTrue(picked)
+        self.assertEqual(self._a.load_arc(aid)["job"]["set"], pset)
+        cid = picked[0]["id"]
+        data = {"problems": [{"concepts": [cid], "level": "create", "type": "run",
+                              "q": f"Run {i}", "solution": "out"} for i in range(9)]}
+        self._a.apply_practice(aid, data, [c["id"] for c in picked], pset=pset)
+        run = self._a.load_view(aid)["practice_runs"][-1]
+        self.assertEqual(run["set"], pset)
+        self.assertEqual(len(run["problems"]), self._a.SET_MAX)
+        self.assertEqual({x["level"] for x in run["problems"]}, {"apply"})   # warmup's only level
+        self.assertEqual(run["problems"][0]["type"], "run")
+        # One open run at a time, set or not.
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.start_problem_set(aid, "standard", "make")
+
+    def test_found_problem_set_keeps_only_problems_with_found_sources(self):
+        aid = self._big()["id"]
+        _, picked, pset = self._a.start_problem_set(aid, "challenge", "find")
+        cid = picked[0]["id"]
+        seen = self._a.seen_urls(["https://ocw.mit.edu/ps1"])
+        data = {"problems": [
+            {"concepts": [cid], "q": "Build it", "solution": "s", "level": "create",
+             "sources": [{"title": "PS1", "url": "https://ocw.mit.edu/ps1"}]},
+            {"concepts": [cid], "q": "Made up", "solution": "s",
+             "sources": [{"title": "Fake", "url": "https://made.up/x"}]}]}
+        self._a.apply_practice(aid, data, [cid], seen=seen, pset=pset)
+        run = self._a.load_arc(aid)["practice_runs"][-1]
+        self.assertEqual([x["q"] for x in run["problems"]], ["Build it"])
+        # Nothing found at all → a clear error, no empty run.
+        self._a.act(aid, "practice_answer", run=run["id"], problem=run["problems"][0]["id"], blank=True)
+        _, picked, pset = self._a.start_problem_set(aid, "standard", "find")
+        with self.assertRaises(self._q.QuestStoreError):
+            self._a.apply_practice(aid, {"problems": [{"concepts": [cid], "q": "x", "solution": "y"}]},
+                                   [cid], pset=pset)
+
+    def test_find_problem_set_needs_a_research_tier(self):
+        aid = self._big()["id"]
+        _, picked, pset = self._a.start_problem_set(aid, "standard", "find")
+        with mock.patch.object(dashboard_app, "_arc_research", return_value=None):
+            dashboard_app._arc_set_worker(aid, picked, pset, "claude", None)
+        self.assertIn("search the web", self._a.load_arc(aid)["job"]["error"])
+
     def test_practice_worker_researches_on_the_claude_tier(self):
         aid = self._practice_ready()
         _, picked = self._a.start_practice(aid, ahead=True)
@@ -5401,7 +6038,10 @@ class ArcStoreTests(unittest.TestCase):
         with mock.patch.object(dashboard_app.router, "chat",
                                return_value={"reply": json.dumps(self.PROBLEMS)}) as chat, \
              mock.patch.object(dashboard_app.threading, "Thread") as fake_thread:
-            r = self.client.post(f"/api/arcs/{aid}/act", json={"action": "practice", "ahead": True})
+            # A tier with no research path, so the user's own default tier (say,
+            # the Claude CLI) is never launched from a test.
+            r = self.client.post(f"/api/arcs/{aid}/act", json={"action": "practice", "ahead": True,
+                                                               "tier": "chatgpt"})
             self.assertEqual(r.get_json()["arc"]["job"]["kind"], "practice")
             kw = fake_thread.call_args.kwargs
             kw["target"](*kw["args"])
